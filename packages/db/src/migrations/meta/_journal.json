@@ -1289,6 +1289,13 @@
       "when": 1784653400000,
       "tag": "0185_plugin_secret_ref_object_form",
       "breakpoints": true
+    },
+    {
+      "idx": 186,
+      "version": "7",
+      "when": 1784653500000,
+      "tag": "0186_company_model_subscriptions",
+      "breakpoints": true
     }
   ]
 }

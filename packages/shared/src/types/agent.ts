@@ -1,3 +1,4 @@
+import type { SubscriptionFailoverSetting } from "../model-subscriptions.js";
 import type {
   AgentAdapterType,
   ModelProfileKey,
@@ -31,6 +32,7 @@ export interface AgentModelProfileConfig {
 
 export interface AgentRuntimeConfig extends Record<string, unknown> {
   modelProfiles?: Partial<Record<ModelProfileKey, AgentModelProfileConfig>>;
+  subscriptionFailover?: SubscriptionFailoverSetting;
 }
 
 export type AgentInstructionsBundleMode = "managed" | "external";

@@ -6,6 +6,7 @@ import {
   parseObject,
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
+import { THIRD_PARTY_PROVIDER_QUOTA_RE } from "@paperclipai/adapter-utils/provider-quota-patterns";
 
 const CLAUDE_AUTH_REQUIRED_RE = /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 const URL_RE = /(https?:\/\/[^\s'"`<>()[\]{};,!?]+[^\s'"`<>()[\]{};,!.?:]+)/gi;
@@ -521,5 +522,5 @@ export function isClaudeProviderQuotaError(input: {
 
   const haystack = buildClaudeTransientHaystack(input);
   if (!haystack) return false;
-  return CLAUDE_PROVIDER_QUOTA_RE.test(haystack);
+  return CLAUDE_PROVIDER_QUOTA_RE.test(haystack) || THIRD_PARTY_PROVIDER_QUOTA_RE.test(haystack);
 }

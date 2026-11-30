@@ -12,6 +12,7 @@ import {
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   envBindingSchema,
   isEnvironmentDriverSupportedForAdapter,
+  readSubscriptionFailoverSetting,
   type BillingType,
   type CostStatus,
   type EnvironmentLeaseStatus,
@@ -50,6 +51,7 @@ import {
   executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
+  companyModelSubscriptions,
   issueApprovals,
   issueComments,
   issuePlanDecompositions,
@@ -95,6 +97,11 @@ import { getTelemetryClient } from "../telemetry.js";
 import { companySkillService } from "./company-skills.js";
 import { budgetService, type BudgetEnforcementScope } from "./budgets.js";
 import { secretService, type MissingRuntimeBinding } from "./secrets.js";
+import {
+  modelSubscriptionService,
+  modelSubscriptionSessionLineage,
+  type ModelSubscriptionRunSelection,
+} from "./model-subscriptions.js";
 import { resolveDefaultAgentWorkspaceDir, resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import {
   buildEventResultSummary,
@@ -346,6 +353,10 @@ export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS = [
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_JITTER_RATIO = 0.25;
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON = "transient_failure";
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON = "transient_failure_retry";
+const MODEL_SUBSCRIPTION_FAILOVER_RETRY_REASON = "model_subscription_failover";
+const MODEL_SUBSCRIPTION_FAILOVER_WAKE_REASON = "model_subscription_failover_retry";
+// Each failover hop is one scheduled attempt; this bounds a chain across a long subscription list.
+const MODEL_SUBSCRIPTION_FAILOVER_MAX_ATTEMPTS = 8;
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS = BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length;
 export const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";
 export const INTERACTION_CONTINUATION_INFRA_WAKE_REASON = "interaction_continuation_infra_retry";
@@ -3218,7 +3229,9 @@ const SESSION_CONFIG_FINGERPRINT_KEY = "__paperclipConfigFingerprint";
 const SESSION_CONFIG_FINGERPRINT_VERSION_KEY = "__paperclipConfigFingerprintVersion";
 const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY = "__paperclipConfigCategoryFingerprints";
+const SESSION_SUBSCRIPTION_LINEAGE_KEY = "__paperclipSubscriptionLineage";
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  SESSION_SUBSCRIPTION_LINEAGE_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
@@ -4070,10 +4083,17 @@ function attachPaperclipSessionMetadataToSessionParams(
   sessionParams: Record<string, unknown> | null | undefined,
   configuredModel: string | null,
   configMetadata?: EffectiveRunSessionConfigMetadata | null,
+  subscriptionLineage?: string | null,
 ) {
   if (!configuredModel && !configMetadata) return sessionParams ?? null;
   const next = { ...(sessionParams ?? {}) };
   if (configuredModel) next[SESSION_CONFIGURED_MODEL_KEY] = configuredModel;
+  // Only non-default lineages are stored, so agents without failover keep identical params.
+  if (subscriptionLineage && subscriptionLineage !== "anthropic") {
+    next[SESSION_SUBSCRIPTION_LINEAGE_KEY] = subscriptionLineage;
+  } else {
+    delete next[SESSION_SUBSCRIPTION_LINEAGE_KEY];
+  }
   if (configMetadata) {
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
@@ -4087,6 +4107,12 @@ function readConfiguredModelFromSessionParams(
   sessionParams: Record<string, unknown> | null | undefined,
 ) {
   return readNonEmptyString(sessionParams?.[SESSION_CONFIGURED_MODEL_KEY]);
+}
+
+export function readSubscriptionLineageFromSessionParams(
+  sessionParams: Record<string, unknown> | null | undefined,
+) {
+  return readNonEmptyString(sessionParams?.[SESSION_SUBSCRIPTION_LINEAGE_KEY]) ?? "anthropic";
 }
 
 export function shouldResetTaskSessionForModelChange(input: {
@@ -5929,6 +5955,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
   const runLogStore = getRunLogStore();
   const secretsSvc = secretService(db);
+  const modelSubscriptionsSvc = modelSubscriptionService(db);
   const companySkills = companySkillService(db);
   const issuesSvc = issueService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -7601,6 +7628,98 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       handoffMarkdown,
       previousRunId: latestRun.id,
     };
+  }
+
+  /** Subscription lineage of the run that last produced `sessionId`, or null when unknown. */
+  async function resolveSessionSubscriptionLineage(agentId: string, sessionId: string) {
+    const row = await db
+      .select({
+        subscriptionId: heartbeatRuns.subscriptionId,
+        provider: companyModelSubscriptions.provider,
+      })
+      .from(heartbeatRuns)
+      .leftJoin(companyModelSubscriptions, eq(companyModelSubscriptions.id, heartbeatRuns.subscriptionId))
+      .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.sessionIdAfter, sessionId)))
+      .orderBy(desc(heartbeatRuns.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!row) return null;
+    if (!row.subscriptionId) return modelSubscriptionSessionLineage(null);
+    // A deleted subscription still counts as its own lineage.
+    return modelSubscriptionSessionLineage({ id: row.subscriptionId, provider: row.provider ?? "deleted" });
+  }
+
+  /**
+   * Handoff note for a run that starts on a different model subscription than
+   * the task's previous session (failover, or switching back after a reset).
+   * Summarises the most recent runs on this task, whichever subscription ran them.
+   */
+  async function buildModelSubscriptionSwitchHandoff(input: {
+    agentId: string;
+    runId: string;
+    issueId: string | null;
+    previousSessionId: string | null;
+    fromLineage: string;
+    toSubscriptionName: string | null;
+    continuationSummaryBody?: string | null;
+  }): Promise<{ reason: string; handoffMarkdown: string }> {
+    const toLabel = input.toSubscriptionName ?? "the agent's default Claude login";
+    const reason = `the model subscription changed to ${toLabel}`;
+    const recentRuns = input.issueId
+      ? await db
+        .select({
+          id: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          errorCode: heartbeatRuns.errorCode,
+          error: heartbeatRuns.error,
+          subscriptionName: companyModelSubscriptions.name,
+          ...heartbeatRunListResultColumns,
+        })
+        .from(heartbeatRuns)
+        .leftJoin(companyModelSubscriptions, eq(companyModelSubscriptions.id, heartbeatRuns.subscriptionId))
+        .where(and(
+          eq(heartbeatRuns.agentId, input.agentId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issueId}`,
+          sql`${heartbeatRuns.id} <> ${input.runId}`,
+          inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "cancelled"]),
+        ))
+        .orderBy(desc(heartbeatRuns.createdAt))
+        .limit(3)
+      : [];
+    const runLines = recentRuns.map((recent) => {
+      const summary = summarizeHeartbeatRunListResultJson({
+        summary: recent.resultSummary,
+        result: recent.resultResult,
+        message: recent.resultMessage,
+        error: recent.resultError,
+        totalCostUsd: recent.resultTotalCostUsd,
+        costUsd: recent.resultCostUsd,
+        costUsdCamel: recent.resultCostUsdCamel,
+      });
+      const text =
+        readNonEmptyString(summary?.summary) ??
+        readNonEmptyString(summary?.result) ??
+        readNonEmptyString(summary?.message) ??
+        readNonEmptyString(recent.error) ??
+        "(no summary)";
+      const on = recent.subscriptionName ?? "default Claude login";
+      const status = recent.errorCode ? `${recent.status}, ${recent.errorCode}` : recent.status;
+      return `  - Run ${recent.id} on ${on} (${status}): ${text.slice(0, 600)}`;
+    });
+    const handoffMarkdown = [
+      "Paperclip session handoff:",
+      input.previousSessionId ? `- Previous session: ${input.previousSessionId}` : "",
+      input.issueId ? `- Issue: ${input.issueId}` : "",
+      `- Rotation reason: ${reason}. The previous conversation is not available on this model, so this is a fresh session.`,
+      runLines.length > 0 ? `- Most recent runs on this task (newest first):\n${runLines.join("\n")}` : "",
+      input.continuationSummaryBody
+        ? `- Issue continuation summary: ${input.continuationSummaryBody.slice(0, 1_500)}`
+        : "",
+      "Continue from the current task state. Re-read the issue thread and any files you need; do not redo work that is already done.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return { reason, handoffMarkdown };
   }
 
   async function resolveSessionBeforeForWakeup(
@@ -10139,6 +10258,58 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     });
 
     return { outcome: "promoted", run: promoted };
+  }
+
+  /**
+   * After a failed run on a model subscription: record quota exhaustion / a bad
+   * key against that subscription and, when another one is usable, queue the
+   * retry immediately. Returns true when a failover retry was queued.
+   */
+  async function scheduleModelSubscriptionFailover(
+    run: typeof heartbeatRuns.$inferSelect,
+    agent: typeof agents.$inferSelect,
+  ): Promise<boolean> {
+    if (!run.subscriptionId) return false;
+    const recovery = readTransientRecoveryContractFromRun(run);
+    let recorded: Awaited<ReturnType<typeof modelSubscriptionsSvc.recordRunOutcome>>;
+    try {
+      recorded = await modelSubscriptionsSvc.recordRunOutcome({
+        agent,
+        subscriptionId: run.subscriptionId,
+        outcome: "failed",
+        errorCode: run.errorCode ?? null,
+        errorMessage: run.error ?? null,
+        retryNotBefore: recovery?.retryNotBefore ?? null,
+      });
+    } catch (error) {
+      logger.warn({ err: error, runId: run.id }, "failed to record model subscription outcome");
+      return false;
+    }
+    if (recorded.action === "none") return false;
+    await appendRunEvent(run, await nextRunEventSeq(run.id), {
+      eventType: "lifecycle",
+      stream: "system",
+      level: "warn",
+      message: recorded.action === "exhausted"
+        ? "Model subscription quota exhausted"
+        : "Model subscription key rejected; marked as needing attention",
+      payload: {
+        subscriptionId: run.subscriptionId,
+        action: recorded.action,
+        failoverAvailable: recorded.failoverAvailable,
+      },
+    });
+    if (!recorded.failoverAvailable) return false;
+    const scheduled = await scheduleBoundedRetryForRun(run, agent, {
+      retryReason: MODEL_SUBSCRIPTION_FAILOVER_RETRY_REASON,
+      wakeReason: MODEL_SUBSCRIPTION_FAILOVER_WAKE_REASON,
+      maxAttempts: MODEL_SUBSCRIPTION_FAILOVER_MAX_ATTEMPTS,
+      delayMs: 0,
+    });
+    if (scheduled.outcome !== "scheduled") return false;
+    // Due now: promote straight to the queue so it starts when this run's slot frees up.
+    const promotion = await promoteScheduledRetryRun(scheduled.run, new Date());
+    return promotion.outcome === "promoted" || promotion.outcome === "not_promoted";
   }
 
   async function scheduleBoundedRetryForRun(
@@ -13209,13 +13380,63 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       wakeResetReason: wakeSessionResetReason,
       preserveLegacySessionWithoutConfigMetadata: acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision,
     });
-    const resetTaskSession = shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
-    const sessionResetReason = sessionConfigFreshness.reasons.join("; ") || null;
+    // Subscription failover: applied after the config fingerprint so a provider swap is
+    // handled explicitly below (fresh session + handoff note) instead of as config drift.
+    let modelSubscriptionSelection: ModelSubscriptionRunSelection | null = null;
+    try {
+      modelSubscriptionSelection = await modelSubscriptionsSvc.resolveForRun({ agent, config: runtimeConfig });
+    } catch (error) {
+      logger.warn(
+        { err: error, runId: run.id, agentId: agent.id },
+        "model subscription selection failed; running with the agent's own adapter config",
+      );
+    }
+    if (modelSubscriptionSelection) {
+      runtimeConfig = modelSubscriptionSelection.config;
+      for (const key of modelSubscriptionSelection.secretEnvKeys) secretKeys.add(key);
+      const selected = modelSubscriptionSelection.subscription;
+      context.paperclipModelSubscription = {
+        id: selected.id,
+        name: selected.name,
+        provider: selected.provider,
+        model: selected.model,
+      };
+      await db
+        .update(heartbeatRuns)
+        .set({ subscriptionId: selected.id, updatedAt: new Date() })
+        .where(eq(heartbeatRuns.id, run.id));
+      await modelSubscriptionsSvc.markUsed(selected.id).catch(() => undefined);
+    } else {
+      delete context.paperclipModelSubscription;
+    }
+    const subscriptionLineage = modelSubscriptionSelection?.lineage ?? modelSubscriptionSessionLineage(null);
+    const previousSubscriptionLineage = readSubscriptionLineageFromSessionParams(
+      taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
+    );
+    const subscriptionSwitched = taskSession != null && previousSubscriptionLineage !== subscriptionLineage;
+    const resetTaskSession =
+      shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset || subscriptionSwitched;
+    const sessionResetReason = [
+      ...sessionConfigFreshness.reasons,
+      ...(subscriptionSwitched ? [`model subscription changed (${previousSubscriptionLineage} → ${subscriptionLineage})`] : []),
+    ].join("; ") || null;
     const taskSessionForRun = resetTaskSession ? null : taskSession;
+    // A session created on another subscription can't be resumed on this one, even when
+    // the wake explicitly asks for it (e.g. a follow-up wake carrying the last session).
+    const explicitResumeSessionId =
+      explicitResumeSessionDisplayId ?? readNonEmptyString(explicitResumeSessionParams?.sessionId);
+    const explicitResumeLineage =
+      explicitResumeSessionId && !subscriptionSwitched && readSubscriptionFailoverSetting(agent.runtimeConfig).mode !== "off"
+        ? await resolveSessionSubscriptionLineage(agent.id, explicitResumeSessionId)
+        : null;
+    const dropExplicitResume =
+      subscriptionSwitched || (explicitResumeLineage !== null && explicitResumeLineage !== subscriptionLineage);
+    const resumeSessionParamsForRun = dropExplicitResume ? null : explicitResumeSessionParams;
+    const resumeSessionDisplayIdForRun = dropExplicitResume ? null : explicitResumeSessionDisplayId;
     const previousSessionParams =
-      explicitResumeSessionParams ??
-      (isCanonicalSessionIdForAdapter(agent.adapterType, explicitResumeSessionDisplayId)
-        ? { sessionId: explicitResumeSessionDisplayId }
+      resumeSessionParamsForRun ??
+      (isCanonicalSessionIdForAdapter(agent.adapterType, resumeSessionDisplayIdForRun)
+        ? { sessionId: resumeSessionDisplayIdForRun }
         : null) ??
       normalizeResumeParamsForAdapter(
         agent.adapterType,
@@ -13794,7 +14015,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         ? runtime.sessionId
         : null;
     const runtimeSessionDisplayId = truncateDisplayId(
-      explicitResumeSessionDisplayId ??
+      resumeSessionDisplayIdForRun ??
         taskSessionForRun?.sessionDisplayId ??
         (sessionCodec.getDisplayId ? sessionCodec.getDisplayId(runtimeSessionParams) : null) ??
         readNonEmptyString(runtimeSessionParams?.sessionId) ??
@@ -13819,7 +14040,26 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       issueId,
       continuationSummaryBody: continuationSummary?.body ?? null,
     });
-    if (sessionCompaction.rotate) {
+    const subscriptionSwitchHandoff = subscriptionSwitched && !sessionCompaction.rotate
+      ? await buildModelSubscriptionSwitchHandoff({
+          agentId: agent.id,
+          runId: run.id,
+          issueId,
+          previousSessionId: taskSession?.sessionDisplayId ?? null,
+          fromLineage: previousSubscriptionLineage,
+          toSubscriptionName: modelSubscriptionSelection?.subscription.name ?? null,
+          continuationSummaryBody: continuationSummary?.body ?? null,
+        })
+      : null;
+    if (subscriptionSwitchHandoff) {
+      context.paperclipSessionHandoffMarkdown = subscriptionSwitchHandoff.handoffMarkdown;
+      context.paperclipSessionRotationReason = subscriptionSwitchHandoff.reason;
+      context.paperclipPreviousSessionId = taskSession?.sessionDisplayId ?? null;
+      runtimeSessionIdForAdapter = null;
+      runtimeSessionParamsForAdapter = null;
+      previousSessionDisplayId = null;
+      runtimeWorkspaceWarnings.push(`Starting a fresh session because ${subscriptionSwitchHandoff.reason}.`);
+    } else if (sessionCompaction.rotate) {
       context.paperclipSessionHandoffMarkdown = sessionCompaction.handoffMarkdown;
       context.paperclipSessionRotationReason = sessionCompaction.reason;
       context.paperclipPreviousSessionId = previousSessionDisplayId ?? runtimeSessionIdForAdapter;
@@ -14648,6 +14888,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }),
         adapterResult.summary ?? null,
       );
+      if (modelSubscriptionSelection && persistedResultJson) {
+        persistedResultJson.modelSubscription = context.paperclipModelSubscription;
+      }
 
       const persistedRunWrite = await setRunStatusIfRunning(run.id, status, {
         finishedAt: new Date(),
@@ -14756,6 +14999,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               },
             });
           }
+        } else if (outcome === "failed" && await scheduleModelSubscriptionFailover(livenessRun, agent)) {
+          // Re-queued on the next subscription; skip the same-subscription quota wait.
         } else if (outcome === "failed" && readTransientRecoveryContractFromRun(livenessRun)) {
           await scheduleBoundedRetryForRun(livenessRun, agent);
         }
@@ -14821,6 +15066,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 nextSessionState.params,
                 configuredModel,
                 sessionConfigMetadata,
+                subscriptionLineage,
               ),
               sessionDisplayId: nextSessionState.displayId,
               lastRunId: finalizedRun.id,
@@ -14952,6 +15198,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               previousSessionParams,
               configuredModel,
               sessionConfigMetadata,
+              subscriptionLineage,
             ),
             sessionDisplayId: previousSessionDisplayId,
             lastRunId: failedRun.id,
