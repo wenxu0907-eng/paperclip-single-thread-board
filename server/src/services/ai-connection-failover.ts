@@ -20,6 +20,7 @@ import {
 } from "@paperclipai/shared";
 import { notFound, unprocessable } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { agentService } from "./agents.js";
 
 export type AiFailoverMemberRow = typeof aiConnectionFailoverMembers.$inferSelect;
 
@@ -201,7 +202,10 @@ export function aiConnectionFailoverService(db: Db, deps: { fetchImpl?: typeof f
       : {};
     if (setting.mode === "off") delete base.subscriptionFailover;
     else base.subscriptionFailover = setting;
-    await db.update(agents).set({ runtimeConfig: base, updatedAt: new Date() }).where(eq(agents.id, agentId));
+    // Agent configuration writes go through the lifecycle module (revisions, interaction locks).
+    await agentService(db).update(agentId, { runtimeConfig: base }, {
+      recordRevision: { source: "model-failover" },
+    });
   }
 
   async function remove(existing: AiFailoverMemberRow) {
