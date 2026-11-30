@@ -19,8 +19,6 @@ CREATE TABLE "ai_connection_failover_members" (
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
+ALTER TABLE "heartbeat_runs" ADD COLUMN "ai_failover_member_id" uuid;--> statement-breakpoint
 ALTER TABLE "ai_connection_failover_members" ADD CONSTRAINT "ai_connection_failover_members_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "ai_connection_failover_members" ADD CONSTRAINT "ai_connection_failover_members_connection_id_tool_connections_id_fk" FOREIGN KEY ("connection_id") REFERENCES "public"."tool_connections"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "ai_connection_failover_members" ADD CONSTRAINT "ai_connection_failover_members_grant_id_connection_grants_id_fk" FOREIGN KEY ("grant_id") REFERENCES "public"."connection_grants"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-CREATE INDEX "ai_connection_failover_members_company_position_idx" ON "ai_connection_failover_members" USING btree ("company_id","position");--> statement-breakpoint
-ALTER TABLE "heartbeat_runs" ADD COLUMN "ai_failover_member_id" uuid;
+CREATE INDEX "ai_connection_failover_members_company_position_idx" ON "ai_connection_failover_members" USING btree ("company_id","position");

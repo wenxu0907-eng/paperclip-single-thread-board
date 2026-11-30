@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, aiConnectionFailoverMembers, heartbeatRuns } from "@paperclipai/db";
+import { agents, aiConnectionFailoverMembers, connectionGrants, heartbeatRuns, toolConnections } from "@paperclipai/db";
 import {
   aiConnectionMetadataSchema,
   aiFailoverLineage,
@@ -119,11 +119,25 @@ export function aiConnectionFailoverService(db: Db, deps: { fetchImpl?: typeof f
   const fetchImpl = deps.fetchImpl ?? fetch;
 
   async function list(companyId: string) {
-    return db
+    const rows = await db
       .select()
       .from(aiConnectionFailoverMembers)
       .where(eq(aiConnectionFailoverMembers.companyId, companyId))
       .orderBy(asc(aiConnectionFailoverMembers.position), asc(aiConnectionFailoverMembers.createdAt));
+    // Members reference connections without FKs; drop any whose connection or grant is gone.
+    const grantIds = rows.map((row) => row.grantId).filter((id): id is string => Boolean(id));
+    if (grantIds.length === 0) return rows;
+    const live = new Set((await db
+      .select({ grantId: connectionGrants.id, connectionId: connectionGrants.connectionId })
+      .from(connectionGrants)
+      .innerJoin(toolConnections, eq(toolConnections.id, connectionGrants.connectionId))
+      .where(inArray(connectionGrants.id, grantIds)))
+      .map((row) => `${row.connectionId}:${row.grantId}`));
+    const orphaned = rows.filter((row) => row.grantId && !live.has(`${row.connectionId}:${row.grantId}`));
+    if (orphaned.length === 0) return rows;
+    await db.delete(aiConnectionFailoverMembers).where(inArray(aiConnectionFailoverMembers.id, orphaned.map((row) => row.id)));
+    const orphanIds = new Set(orphaned.map((row) => row.id));
+    return rows.filter((row) => !orphanIds.has(row.id));
   }
 
   async function getById(id: string) {

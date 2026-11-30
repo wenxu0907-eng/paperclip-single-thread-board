@@ -1,6 +1,5 @@
 import { boolean, index, integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
-import { connectionGrants, toolConnections } from "./tool_access.js";
 
 /** Ordered failover list for opted-in claude_local agents (COM-545). */
 export const aiConnectionFailoverMembers = pgTable("ai_connection_failover_members", {
@@ -8,8 +7,10 @@ export const aiConnectionFailoverMembers = pgTable("ai_connection_failover_membe
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   position: integer("position").notNull().default(0),
   // Both null = the agent's own default setup (e.g. the local Claude Code login).
-  connectionId: uuid("connection_id").references(() => toolConnections.id, { onDelete: "cascade" }),
-  grantId: uuid("grant_id").references(() => connectionGrants.id, { onDelete: "cascade" }),
+  // No FKs: connection tables are rebuilt by connection migrations; the service
+  // drops members whose connection or grant no longer exists.
+  connectionId: uuid("connection_id"),
+  grantId: uuid("grant_id"),
   provider: text("provider"),
   method: text("method"),
   bindingMode: text("binding_mode"),

@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, connectionGrants, createDb } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { aiConnectionFailoverRoutes } from "../routes/ai-connection-failover.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -104,6 +104,16 @@ describeEmbeddedPostgres("ai connection failover routes", () => {
 
     const listed = await request(app).get(`/companies/${companyId}/ai-connection-failover`).expect(200);
     expect(JSON.stringify(listed.body)).not.toContain("sk-kimi-secret");
+  });
+
+  it("drops members whose connection grant was deleted", async () => {
+    const { app, companyId, kimi } = await setup();
+    await request(app).post(`/companies/${companyId}/ai-connection-failover`).send({ label: "Own setup" }).expect(201);
+    await request(app).post(`/companies/${companyId}/ai-connection-failover`)
+      .send({ connectionId: kimi.connectionId, grantId: kimi.grantId }).expect(201);
+    await db.delete(connectionGrants).where(eq(connectionGrants.id, kimi.grantId));
+    const listed = await request(app).get(`/companies/${companyId}/ai-connection-failover`).expect(200);
+    expect(listed.body.members.map((m: { label: string }) => m.label)).toEqual(["Own setup"]);
   });
 
   it("tests a gateway with a 1-token Messages request and records the outcome", async () => {
