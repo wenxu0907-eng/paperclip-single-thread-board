@@ -3417,6 +3417,13 @@
       "when": 1794846577000,
       "tag": "0489_plugin_secret_ref_object_form",
       "breakpoints": true
+    },
+    {
+      "idx": 490,
+      "version": "7",
+      "when": 1794846677000,
+      "tag": "0490_ai_connection_failover",
+      "breakpoints": true
     }
   ]
 }

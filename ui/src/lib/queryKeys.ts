@@ -44,6 +44,9 @@ export const queryKeys = {
     exportFidelity: (companyId: string) =>
       ["companies", companyId, "export-fidelity"] as const,
   },
+  aiConnectionFailover: {
+    list: (companyId: string) => ["ai-connection-failover", companyId] as const,
+  },
   apps: {
     gallery: (companyId: string) => ["apps", companyId, "gallery"] as const,
     attention: (companyId: string) => ["apps", companyId, "attention"] as const,

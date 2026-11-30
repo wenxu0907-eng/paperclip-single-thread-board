@@ -1,3 +1,4 @@
+import { createAiFailoverMemberSchema, updateAiFailoverMemberSchema, reorderAiFailoverMembersSchema, setAgentSubscriptionFailoverSchema } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
@@ -9392,6 +9393,69 @@ registry.registerPath({
   summary: "Delete a company skill",
   request: { params: z.object({ companyId: z.string(), skillId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/ai-connection-failover",
+  tags: ["ai-connections"],
+  summary: "List the model failover order and per-agent opt-ins",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/ai-connection-failover",
+  tags: ["ai-connections"],
+  summary: "Add an AI connection (or the agent's own setup) to the failover order",
+  request: { params: z.object({ companyId: z.string() }), body: jsonBody(createAiFailoverMemberSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/ai-connection-failover/reorder",
+  tags: ["ai-connections"],
+  summary: "Set the model failover order",
+  request: { params: z.object({ companyId: z.string() }), body: jsonBody(reorderAiFailoverMembersSchema) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/ai-connection-failover/agents/{agentId}",
+  tags: ["ai-connections"],
+  summary: "Set an agent's model failover opt-in",
+  request: { params: z.object({ companyId: z.string(), agentId: z.string() }), body: jsonBody(setAgentSubscriptionFailoverSchema) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/companies/{companyId}/ai-connection-failover/{memberId}",
+  tags: ["ai-connections"],
+  summary: "Update a failover account (label, model, enable, reset status)",
+  request: { params: z.object({ companyId: z.string(), memberId: z.string() }), body: jsonBody(updateAiFailoverMemberSchema) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/ai-connection-failover/{memberId}",
+  tags: ["ai-connections"],
+  summary: "Remove an account from the failover order",
+  request: { params: z.object({ companyId: z.string(), memberId: z.string() }) },
+  responses: { 204: { description: "Removed" }, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/ai-connection-failover/{memberId}/test",
+  tags: ["ai-connections"],
+  summary: "Send a 1-token request to check a failover account's endpoint and key",
+  request: { params: z.object({ companyId: z.string(), memberId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 
 registry.registerPath({

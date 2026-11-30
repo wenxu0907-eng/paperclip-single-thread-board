@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
+import { detectAnthropicCompatibleBiller } from "@paperclipai/adapter-utils/provider-quota-patterns";
 import {
   managedRemoteHomeEnvironment,
   adapterExecutionTargetIsRemote,
@@ -511,6 +512,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const modelEnv = executionTargetIsRemote ? env : effectiveEnv;
   const model = resolveClaudeModel(config.model, modelEnv);
   const billingType = resolveClaudeBillingType(effectiveEnv);
+  const compatibleBiller = detectAnthropicCompatibleBiller(effectiveEnv.ANTHROPIC_BASE_URL);
   const claudeSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredSkillNames = new Set(resolveClaudeDesiredSkillNames(config, claudeSkillEntries));
   // Keep per-run working-copy paths out of the content-addressed system prompt.
@@ -996,7 +998,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
         const parsed = consumeAccounting(stdout);
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
-          provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: compatibleBiller ?? "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : compatibleBiller ?? "anthropic",
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
             usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
       });
@@ -1054,8 +1056,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
           usageBasis: "per_run",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: compatibleBiller ?? "anthropic",
+          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : compatibleBiller ?? "anthropic",
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
@@ -1124,8 +1126,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
           usageBasis: "per_run",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: compatibleBiller ?? "anthropic",
+          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : compatibleBiller ?? "anthropic",
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
@@ -1314,8 +1316,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
-        provider: "anthropic",
-        biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+        provider: compatibleBiller ?? "anthropic",
+        biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : compatibleBiller ?? "anthropic",
         model: Object.keys(parseObject(parsed.modelUsage)).length > 1 ? "mixed" : parsedStream.model || asString(parsed.model, model),
         billingType,
         costUsd: parsedStream.costUsd,
@@ -1373,8 +1375,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: false,
           errorMessage,
           errorCode: "claude_cli_version_incompatible",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: compatibleBiller ?? "anthropic",
+          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : compatibleBiller ?? "anthropic",
           model,
           billingType,
           resultJson: {
