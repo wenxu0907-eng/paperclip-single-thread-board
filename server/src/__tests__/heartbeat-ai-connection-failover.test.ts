@@ -164,6 +164,12 @@ describeEmbeddedPostgres("heartbeat model failover across AI connections", () =>
     const heartbeat = heartbeatService(db);
     heartbeats.push(heartbeat);
     tick = async () => {
+      // Like the server scheduler, pass only once the last run's cleanup has had a moment
+      // to release the issue; promoting mid-cleanup defers the retry by 30s.
+      const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      if (rows.some((row) => row.status === "running")) return;
+      const lastFinished = Math.max(0, ...rows.map((row) => row.finishedAt?.getTime() ?? 0));
+      if (Date.now() - lastFinished < 1_500) return;
       await heartbeat.promoteDueScheduledRetries(new Date());
       await heartbeat.resumeQueuedRuns();
     };
