@@ -44,6 +44,7 @@ const apiPrefixes: Record<string, string> = {
   "openapi.ts": "/api",
   "plugin-ui-static.ts": "/api",
   "plugins.ts": "/api",
+  "model-subscriptions.ts": "/api",
   "projects.ts": "/api",
   "resource-memberships.ts": "/api",
   "routines.ts": "/api",

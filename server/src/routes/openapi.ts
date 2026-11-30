@@ -114,6 +114,10 @@ import {
   companySkillTestRunTemplateUpdateSchema,
   evaluateSkillPolicySchema,
   replaceSkillPolicySchema,
+  createModelSubscriptionSchema,
+  updateModelSubscriptionSchema,
+  reorderModelSubscriptionsSchema,
+  setAgentSubscriptionFailoverSchema,
   updateInboxAgentPolicySchema,
   // Issue tree
   createIssueTreeHoldSchema,
@@ -4284,6 +4288,74 @@ registry.registerPath({
     body: jsonBody(evaluateSkillPolicySchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+const modelSubscriptionParams = z.object({ companyId: z.string(), subscriptionId: z.string() });
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/model-subscriptions",
+  tags: ["companies"],
+  summary: "List model subscriptions and per-agent failover opt-ins",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/model-subscriptions",
+  tags: ["companies"],
+  summary: "Add a model subscription (the API key is stored as a company secret)",
+  request: { params: z.object({ companyId: z.string() }), body: jsonBody(createModelSubscriptionSchema) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/model-subscriptions/reorder",
+  tags: ["companies"],
+  summary: "Set the failover order of model subscriptions",
+  request: { params: z.object({ companyId: z.string() }), body: jsonBody(reorderModelSubscriptionsSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/model-subscriptions/agents/{agentId}",
+  tags: ["companies"],
+  summary: "Set an agent's subscription failover opt-in",
+  request: {
+    params: z.object({ companyId: z.string(), agentId: z.string() }),
+    body: jsonBody(setAgentSubscriptionFailoverSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/companies/{companyId}/model-subscriptions/{subscriptionId}",
+  tags: ["companies"],
+  summary: "Update a model subscription (rename, model, enable, rotate key, reset status)",
+  request: { params: modelSubscriptionParams, body: jsonBody(updateModelSubscriptionSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/model-subscriptions/{subscriptionId}",
+  tags: ["companies"],
+  summary: "Delete a model subscription and its stored key",
+  request: { params: modelSubscriptionParams },
+  responses: { 204: { description: "Deleted" }, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/model-subscriptions/{subscriptionId}/test",
+  tags: ["companies"],
+  summary: "Send a 1-token request to check a model subscription's endpoint and key",
+  request: { params: modelSubscriptionParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({

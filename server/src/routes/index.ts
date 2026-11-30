@@ -16,6 +16,7 @@ export { routineRoutes } from "./routines.js";
 export { goalRoutes } from "./goals.js";
 export { approvalRoutes } from "./approvals.js";
 export { secretRoutes } from "./secrets.js";
+export { modelSubscriptionRoutes } from "./model-subscriptions.js";
 export { toolAccessRoutes } from "./tool-access.js";
 export { smokeLabRoutes } from "./smoke-lab.js";
 export { costRoutes } from "./costs.js";
