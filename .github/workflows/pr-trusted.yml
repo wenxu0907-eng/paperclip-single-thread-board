@@ -25,7 +25,8 @@ concurrency:
 
 jobs:
   gate:
-    uses: paperclipai/paperclip/.github/workflows/ci-routing.yml@master
+    # Fork: use this branch's routing so the plan matches its scripts (COM-551).
+    uses: ./.github/workflows/ci-routing.yml
 
   test_selection:
     name: Select Vitest files
