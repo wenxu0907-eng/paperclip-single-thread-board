@@ -1,4 +1,5 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { isThirdPartyProviderQuotaText } from "@paperclipai/adapter-utils/provider-quota-patterns";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -713,7 +714,8 @@ export function classifyAdapterFailureForRecovery(
   }
   if (
     latestRun.errorCode !== "provider_quota" &&
-    !PROVIDER_QUOTA_ERROR_RE.test(error)
+    !PROVIDER_QUOTA_ERROR_RE.test(error) &&
+    !isThirdPartyProviderQuotaText(error)
   )
     return null;
 

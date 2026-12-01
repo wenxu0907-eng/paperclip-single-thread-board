@@ -25,7 +25,8 @@ concurrency:
 
 jobs:
   gate:
-    uses: paperclipai/paperclip/.github/workflows/ci-routing.yml@master
+    # Fork: use this branch's routing so the plan matches its scripts (COM-551).
+    uses: ./.github/workflows/ci-routing.yml
 
   test_selection:
     name: Select Vitest files
@@ -838,7 +839,9 @@ jobs:
     needs: [gate]
     if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
-    timeout-minutes: 20
+    # Fork (COM-551): no base-branch run saves the Runner release crate, so the
+    # native server lane builds it cold; 20 minutes was not enough.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 4 || 256 }}
@@ -1055,6 +1058,15 @@ jobs:
           args: '[]'
           partition: ${{ strategy.job-index || 0 }}
           force: ${{ needs.gate.outputs.profile_ci == 'true' || needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).mode != 'enabled' || fromJSON(needs.gate.outputs.plan).forceReason != null }}
+
+      # Fork (COM-551): on a release-crate cache miss, build paperclip-runnerd
+      # here, uncontended, with the same command dot-runner.test.ts runs in its
+      # beforeAll. Its 300s cargo budget then finds the binary up to date
+      # instead of timing out on a cold build alongside other test files.
+      - name: Build the Runner release binary on a cache miss
+        if: ${{ matrix.release_crate == true && matrix.command != 'check:runner' && steps.runner_release_crate.outputs.cache-hit != 'true' }}
+        working-directory: packages/paperclip-runner
+        run: cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd
 
       - name: Verify Paperclip Runner
         if: matrix.command != 'check:runner' || hashFiles('turbo.json') == ''

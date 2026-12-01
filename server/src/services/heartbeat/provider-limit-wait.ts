@@ -1,4 +1,5 @@
 import type { Db } from "@paperclipai/db";
+import { aiConnectionFailoverService } from "../ai-connection-failover.js";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
@@ -45,6 +46,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     if (options.resumingAdmittedRun || options.conversation) return false;
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
+    // Model failover selects another account when this one is exhausted (COM-545).
+    if (await aiConnectionFailoverService(db).hasUsableMember(agent).catch(() => false)) return false;
     const now = new Date();
     const cooldown = await agentProviderLimitCooldown(db, {
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,

@@ -82,6 +82,9 @@ export default defineConfig({
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.resolve(import.meta.dirname, "fixtures/agent-chat-github.mjs")} --import=${path.resolve(import.meta.dirname, "fixtures/ai-connection-provider.mjs")}`,
       PORT: String(PORT),
       PAPERCLIP_OPEN_ON_LISTEN: "false",
+      // Keep e2e hermetic: the live announcement feed added a sidebar card on
+      // 2026-12-01 that hid nav links. Announcement specs mock the API in the browser.
+      PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false",
       PAPERCLIP_API_URL: BASE_URL,
       PAPERCLIP_HOME,
       PAPERCLIP_INSTANCE_ID,

@@ -167,6 +167,24 @@ describe("isClaudeModelNotFoundError", () => {
 });
 
 describe("isClaudeTransientUpstreamError", () => {
+  it("classifies Kimi / DeepSeek / GLM out-of-quota failures as provider quota, not transient", () => {
+    for (const errorMessage of [
+      'API Error: 402 {"error":{"message":"Insufficient Balance","type":"unknown_error"}}',
+      'API Error: 429 {"error":{"type":"exceeded_current_quota_error","message":"Your account is suspended"}}',
+      'API Error: 429 {"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-11-30 18:00:00"}}',
+      'API Error: 429 {"error":{"code":"1113","message":"Insufficient balance or no resource package. Please recharge."}}',
+    ]) {
+      expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+      expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+    }
+  });
+
+  it("keeps a plain third-party rate limit transient", () => {
+    const errorMessage = 'API Error: 429 {"error":{"type":"rate_limit_reached_error","message":"Too many requests"}}';
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(false);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(true);
+  });
+
   it("classifies the 'out of extra usage' subscription window failure as provider quota", () => {
     expect(
       isClaudeProviderQuotaError({

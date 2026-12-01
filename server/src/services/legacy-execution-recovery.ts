@@ -102,6 +102,24 @@ export function legacyExecutionNeedsReconciliation(
   );
 }
 
+/** The dispatch gate suppressed this disposition-repair run before its
+ * adapter started, because the task's disposition was already recorded. No
+ * provider action happened, so record the bootstrap receipt and an expected
+ * control-plane stop. Without them the empty run was held for reconciliation,
+ * and the task's next message waited on any open card (COM-550, PRI-9). */
+export function legacyRepairSuppressedResult(reason: string, now: Date) {
+  return {
+    executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    cancellation: {
+      source: "control_plane",
+      expected: true,
+      initiator: { type: "system" },
+      reason: `Disposition repair suppressed: ${reason}`,
+      recordedAt: now.toISOString(),
+    },
+  };
+}
+
 /** Admission-wait receipts are only exempt after retained execution evidence agrees.
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {

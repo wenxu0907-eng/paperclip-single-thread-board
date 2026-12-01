@@ -321,6 +321,7 @@ import {
 } from "./ai-connection-runtime.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
 import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import { aiConnectionFailoverService, previousAiFailoverLineage } from "./ai-connection-failover.js";
 import {
   getExecutionBlocker,
 } from "./execution-blocker.js";
@@ -331,6 +332,7 @@ import {
 import {
   settleInterruptedNativeBootstrap,
   settleCancelledLegacyPreparation,
+  legacyRepairSuppressedResult,
 } from "./legacy-execution-recovery.js";
 import { resumePauseInterruptedWork } from "./issue-tree-resume.js";
 import {
@@ -2812,6 +2814,39 @@ export function heartbeatService(
           throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this connection pool", { configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId, actionUrl: `/agents/${agent.id}/runtime`, fingerprint: `ai-router:${requestedAiBinding.connectionId}` } });
         }
       }
+      // Model failover (COM-545): an opted-in claude_local agent runs on the first usable
+      // account in the company's failover order. A "default" member keeps the agent's own setup.
+      if (requestedAiBinding?.mode !== "router" && !preconfiguredHome) {
+        const failoverSelection = await aiConnectionFailoverService(db).resolveForRun({ agent }).catch((err: unknown) => {
+          logger.warn({ err, runId: run.id }, "model failover selection failed; using the agent's own AI connection");
+          return null;
+        });
+        if (failoverSelection) {
+          const member = failoverSelection.member;
+          if (failoverSelection.binding) aiBinding = failoverSelection.binding;
+          if (failoverSelection.model) {
+            config = { ...config, model: failoverSelection.model };
+            agent = { ...agent, adapterConfig: config };
+          }
+          context.aiFailoverSelection = { memberId: member.id, label: member.label, lineage: failoverSelection.lineage, model: failoverSelection.model };
+          // A session from another account can't be resumed here, even on an explicit resume.
+          const previousLineage = await previousAiFailoverLineage(db, { agentId: agent.id, runId: run.id, taskKey });
+          if (previousLineage !== null && previousLineage !== failoverSelection.lineage) {
+            context.forceFreshSession = true;
+            context.aiFailoverSwitchedFrom = previousLineage;
+            delete context.resumeSessionParams;
+            delete context.resumeSessionDisplayId;
+          } else {
+            delete context.aiFailoverSwitchedFrom;
+          }
+          await db.update(heartbeatRuns).set({ aiFailoverMemberId: member.id }).where(eq(heartbeatRuns.id, run.id));
+          await aiConnectionFailoverService(db).markUsed(member.id).catch(() => undefined);
+          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: `Using failover account "${member.label}"`, payload: { memberId: member.id, model: config.model, switchedFrom: context.aiFailoverSwitchedFrom ?? null } });
+        } else {
+          delete context.aiFailoverSelection;
+          delete context.aiFailoverSwitchedFrom;
+        }
+      }
       if (isConversation(issueContext)) {
         delete context.resumeSessionParams;
         delete context.resumeSessionDisplayId;
@@ -3122,9 +3157,11 @@ export function heartbeatService(
           return { dispatched: false };
         const repairBlock = await recovery.legacyRepairDispatchBlock(run.id);
         if (repairBlock) {
+          const suppressedAt = new Date();
           const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-            finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+            finishedAt: suppressedAt, errorCode: "legacy_disposition_repair_suppressed",
             error: `Disposition repair suppressed: ${repairBlock}`,
+            resultJson: { ...(run.resultJson ?? {}), ...legacyRepairSuppressedResult(repairBlock, suppressedAt) },
           });
           if (cancelled.updated) {
             await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: repairBlock });
