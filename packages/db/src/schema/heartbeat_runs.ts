@@ -136,6 +136,8 @@ export const heartbeatRuns = pgTable(
     nextAction: text("next_action"),
     contextSnapshot: jsonb("context_snapshot").$type<Record<string, unknown>>(),
     aiFailoverMemberId: uuid("ai_failover_member_id"),
+    // Harness that actually ran when failover switched it (COM-546); null = the agent's own adapter type.
+    effectiveAdapterType: text("effective_adapter_type"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

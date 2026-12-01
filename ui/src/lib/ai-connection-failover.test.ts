@@ -6,6 +6,8 @@ import {
   eligibleAiFailoverConnections,
   formatAiFailoverResetTime,
   hasAiFailoverOwnSetupMember,
+  availableAiFailoverCliHarnesses,
+  aiFailoverMemberDetail,
   moveAiFailoverMemberId,
   toggleAiFailoverCustomMember,
 } from "./ai-connection-failover";
@@ -61,7 +63,16 @@ describe("eligibility", () => {
       [{ connectionId: "3", grantId: "g-3" }, { connectionId: null, grantId: null }],
     );
     expect(result.map((c) => c.id)).toEqual(["1"]);
-    expect(hasAiFailoverOwnSetupMember([{ connectionId: null }])).toBe(true);
-    expect(hasAiFailoverOwnSetupMember([{ connectionId: "1" }])).toBe(false);
+    expect(hasAiFailoverOwnSetupMember([{ connectionId: null, harness: "claude_local" }])).toBe(true);
+    expect(hasAiFailoverOwnSetupMember([{ connectionId: "1", harness: "claude_local" }])).toBe(false);
+    // A Codex/Gemini CLI login is not the agent's own setup.
+    expect(hasAiFailoverOwnSetupMember([{ connectionId: null, harness: "codex_local" }])).toBe(false);
+  });
+
+  it("offers each CLI login once and describes CLI members", () => {
+    expect(availableAiFailoverCliHarnesses([{ harness: "claude_local" }]).map((entry) => entry.harness)).toEqual(["codex_local", "gemini_local"]);
+    expect(availableAiFailoverCliHarnesses([{ harness: "codex_local" }])).toEqual([{ harness: "gemini_local", label: "Gemini CLI (local login)" }]);
+    expect(aiFailoverMemberDetail({ harness: "claude_local", model: null })).toBe("Default model");
+    expect(aiFailoverMemberDetail({ harness: "codex_local", model: "gpt-5.3-codex" })).toBe("Codex CLI · gpt-5.3-codex · memory via snapshot");
   });
 });

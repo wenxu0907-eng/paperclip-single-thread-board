@@ -253,7 +253,7 @@ export interface HeartbeatAdapterSessionInput {
     executionContinuation: TaskContext["executionContinuation"];
   };
   session: {
-    runtime: { sessionId: string | null };
+    runtime: { sessionId: string | null; adapterType?: string | null };
     taskSession: TaskSession;
     sessionCodec: SessionCodec;
     explicitResumeSessionDisplayId: string | null;
@@ -276,8 +276,11 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
   const { runtime, taskSession, sessionCodec, explicitResumeSessionDisplayId, runtimeSessionParams, managedAiRuntime, prepared } = input.session;
   const { sessionConfigMetadata, sessionConfigFreshness, resetTaskSession, taskSessionForRun, taskSessionCredentialCompatible, previousSessionParams } = prepared;
   const { latestWorkspaceConfigMetadata, workspaceConfigFreshness, reusedExecutionWorkspace, resolvedWorkspaceReusePolicy, persistedExecutionWorkspace, runtimeWorkspaceWarnings, requestedShouldReuseExisting, workspaceReuseRequest } = input.workspace;
+  // The agent-level session belongs to whichever harness last ran (model failover
+  // may have switched it); never hand one harness another harness's session.
+  const runtimeSessionFromOtherHarness = Boolean(runtime.adapterType) && runtime.adapterType !== agent.adapterType;
   const runtimeSessionFallback =
-    taskKey || resetTaskSession
+    taskKey || resetTaskSession || runtimeSessionFromOtherHarness
       ? null
       : isCanonicalSessionIdForAdapter(agent.adapterType, runtime.sessionId)
         ? runtime.sessionId

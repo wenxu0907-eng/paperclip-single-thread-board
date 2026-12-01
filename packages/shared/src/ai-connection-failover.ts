@@ -6,11 +6,32 @@ import type { AiAuthMethod, AiProvider } from "./ai-connections.js";
  * When a run fails because its account is out of quota, the account is marked
  * exhausted until it resets and the task is re-queued immediately on the next
  * usable member. A member is either an existing AI connection (connection +
- * grant, e.g. a Kimi / DeepSeek / GLM Messages-API gateway) or the agent's own
- * default setup (e.g. the machine's Claude Code login).
+ * grant, e.g. a Kimi / DeepSeek / GLM Messages-API gateway), the agent's own
+ * default setup (e.g. the machine's Claude Code login), or another harness's
+ * local login (Codex CLI / Gemini CLI, COM-546).
  */
 
 export const AI_CONNECTION_FAILOVER_ADAPTER_TYPES = ["claude_local"] as const;
+
+/**
+ * Harness a member runs on. claude_local members keep the agent's harness;
+ * codex_local / gemini_local members switch the run to that CLI's local login,
+ * with the memory bridge carrying Claude auto-memory across.
+ */
+export const AI_FAILOVER_HARNESSES = ["claude_local", "codex_local", "gemini_local"] as const;
+export type AiFailoverHarness = (typeof AI_FAILOVER_HARNESSES)[number];
+export const AI_FAILOVER_CROSS_HARNESS_LABELS: Record<Exclude<AiFailoverHarness, "claude_local">, string> = {
+  codex_local: "Codex CLI (local login)",
+  gemini_local: "Gemini CLI (local login)",
+};
+
+export function normalizeAiFailoverHarness(value: unknown): AiFailoverHarness {
+  return (AI_FAILOVER_HARNESSES as readonly unknown[]).includes(value) ? value as AiFailoverHarness : "claude_local";
+}
+
+export function isAiFailoverCrossHarness(harness: AiFailoverHarness | string | null | undefined) {
+  return normalizeAiFailoverHarness(harness) !== "claude_local";
+}
 
 /**
  * Anthropic-compatible coding-plan endpoints Claude Code can call. Saved as
@@ -51,7 +72,8 @@ export interface AiFailoverMember {
   id: string;
   companyId: string;
   position: number;
-  /** null = the agent's own default setup (e.g. the local Claude Code login). */
+  harness: AiFailoverHarness;
+  /** null = the agent's own default setup, or a cross-harness local login. */
   connectionId: string | null;
   grantId: string | null;
   provider: AiProvider | null;
@@ -169,7 +191,10 @@ export function selectAiFailoverMember<T extends SelectableAiFailoverMember>(
  * Session lineage of a member: runs on the same lineage may resume each
  * other's Claude session; a different lineage needs a fresh session.
  */
-export function aiFailoverLineage(member: { connectionId: string | null; grantId: string | null } | null | undefined) {
+export function aiFailoverLineage(
+  member: { connectionId: string | null; grantId: string | null; harness?: string | null } | null | undefined,
+) {
+  if (member && isAiFailoverCrossHarness(member.harness)) return `harness:${normalizeAiFailoverHarness(member.harness)}`;
   if (!member?.connectionId || !member.grantId) return "default";
   return `connection:${member.connectionId}:${member.grantId}`;
 }
@@ -177,6 +202,8 @@ export function aiFailoverLineage(member: { connectionId: string | null; grantId
 // ---- API validators ----
 
 export const createAiFailoverMemberSchema = z.object({
+  /** Omit (or claude_local) for Claude Code; codex_local / gemini_local use that CLI's local login. */
+  harness: z.enum(AI_FAILOVER_HARNESSES).optional(),
   /** Omit both for the agent's own default setup. */
   connectionId: z.string().uuid().nullable().optional(),
   grantId: z.string().uuid().nullable().optional(),
@@ -186,6 +213,9 @@ export const createAiFailoverMemberSchema = z.object({
 }).strict().refine(
   (value) => Boolean(value.connectionId) === Boolean(value.grantId),
   "connectionId and grantId go together",
+).refine(
+  (value) => !isAiFailoverCrossHarness(value.harness) || !value.connectionId,
+  "Codex and Gemini members use the CLI's local login, not an AI connection",
 );
 export type CreateAiFailoverMember = z.infer<typeof createAiFailoverMemberSchema>;
 

@@ -59,8 +59,10 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GEMINI_LOCAL_MODEL, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
+  classifyGeminiQuotaFailure,
   describeGeminiFailure,
   detectGeminiAuthRequired,
+  detectGeminiQuotaExhausted,
   isGeminiTransientNetworkError,
   isGeminiTurnLimitResult,
   isGeminiSessionUnrecoverableError,
@@ -728,6 +730,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         stderrLine ||
         `Gemini exited with code ${attempt.proc.exitCode ?? -1}`;
       const failed = (attempt.proc.exitCode ?? 0) !== 0;
+      const quotaFailure = failed && !authMeta.requiresAuth && detectGeminiQuotaExhausted({
+        parsed: attempt.parsed.resultEvent,
+        stdout: attempt.proc.stdout,
+        stderr: attempt.proc.stderr,
+      }).exhausted
+        ? classifyGeminiQuotaFailure(
+          [parsedError, structuredFailure, attempt.proc.stderr, attempt.proc.stdout].filter(Boolean).join("\n"),
+          new Date(),
+        )
+        : null;
       const clearSessionForTurnLimit = isGeminiTurnLimitResult(
         attempt.parsed.resultEvent,
         attempt.proc.exitCode,
@@ -773,11 +785,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? attempt.proc.errorCode
           : failed && authMeta.requiresAuth
           ? "gemini_auth_required"
+          : quotaFailure
+          ? quotaFailure.errorCode
           : failed && clearSessionForTurnLimit
           ? "max_turns_exhausted"
           : failed && networkUnavailable
           ? "gemini_network_unavailable"
           : null,
+        ...(quotaFailure && !attempt.proc.errorCode
+          ? { errorFamily: quotaFailure.errorFamily, retryNotBefore: quotaFailure.retryNotBefore ?? null }
+          : {}),
         usage: attempt.parsed.usage,
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,

@@ -23,6 +23,7 @@ vi.mock("@paperclipai/adapter-utils/workspace-restore-teardown", async (importOr
 
 import {
   buildGeminiAcpConfig,
+  classifyGeminiTerminalSessionFailure,
   createGeminiAcpExecutor,
   nodeVersionMeetsGeminiAcpMinimum,
   resolveGeminiExecutionEngine,
@@ -792,5 +793,20 @@ describe("gemini_local ACP lane", () => {
         expect.objectContaining({ code: "gemini_acp_credentials_detected" }),
       ]),
     );
+  });
+});
+
+describe("classifyGeminiTerminalSessionFailure", () => {
+  const now = new Date("2026-12-01T12:00:00.000Z");
+
+  it("turns a quota failure on the ACP engine into provider_quota", () => {
+    expect(classifyGeminiTerminalSessionFailure(
+      { category: "limit", title: "RESOURCE_EXHAUSTED", details: "Quota exceeded. Please retry in 10s." }, now,
+    )).toEqual({ errorCode: "provider_quota", errorFamily: "provider_quota", retryNotBefore: "2026-12-01T12:00:10.000Z" });
+  });
+
+  it("leaves auth and unrelated failures to the generic path", () => {
+    expect(classifyGeminiTerminalSessionFailure({ category: "access", title: "quota project not set" }, now)).toBeNull();
+    expect(classifyGeminiTerminalSessionFailure({ category: "limit", title: "Context window exceeded" }, now)).toBeNull();
   });
 });
