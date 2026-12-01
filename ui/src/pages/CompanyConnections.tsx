@@ -6,6 +6,7 @@ import { DecisionModelSettingsSection } from "../components/decision-models/Deci
 import { FastResponseSettingsSection } from "../components/fast-responses/FastResponseSettings";
 import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
 import { PromptInjectionPreventionSettingsSection } from "../components/prompt-injection-prevention/PromptInjectionPreventionSettings";
+import { AiConnectionFailoverPanel } from "../components/ai-connections/AiConnectionFailoverPanel";
 
 export function CompanyConnections() {
   const { selectedCompany, selectedCompanyId } = useCompany();
@@ -35,6 +36,9 @@ export function CompanyConnections() {
         <h1 className="text-lg font-semibold">Connections</h1>
       </div>
       <DecisionModelSettingsSection key={selectedCompanyId} companyId={selectedCompanyId} />
+      <div className="max-w-2xl border-t border-border pt-8">
+        <AiConnectionFailoverPanel key={`failover-${selectedCompanyId}`} companyId={selectedCompanyId} />
+      </div>
       <div className="max-w-2xl border-t border-border pt-8">
         <PromptInjectionPreventionSettingsSection key={`injection-${selectedCompanyId}`} companyId={selectedCompanyId} />
       </div>

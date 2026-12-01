@@ -18,6 +18,7 @@ import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
+import { aiConnectionFailoverService } from "../ai-connection-failover.js";
 import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError } from "../remote-workspace-transport.js";
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
@@ -84,6 +85,11 @@ type Agent = typeof agents.$inferSelect;
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getIssueExecutionContext"]>> | null;
 type TaskSession = Awaited<ReturnType<RunState["getTaskSession"]>> | null;
+
+const MODEL_FAILOVER_RETRY_REASON = "model_subscription_failover";
+const MODEL_FAILOVER_WAKE_REASON = "model_subscription_failover_retry";
+// Each failover hop is one scheduled attempt; this bounds a chain across a long account list.
+const MODEL_FAILOVER_MAX_ATTEMPTS = 8;
 
 /** Completion persists terminal outcomes; the executor retains dispatch and cleanup ownership. */
 export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
@@ -436,6 +442,47 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     processRunCancellationSettlements,
     failedProcessRunCancellations,
   } = dependencies;
+
+  /**
+   * COM-545: a failed run on a failover account records quota exhaustion (or a
+   * rejected key) against that account and, when another account is usable,
+   * queues the retry with no delay. Returns true when that retry was queued.
+   */
+  async function scheduleModelFailoverRetry(run: Run, agent: Agent): Promise<boolean> {
+    if (!run.aiFailoverMemberId) return false;
+    const failover = aiConnectionFailoverService(db);
+    let recorded: Awaited<ReturnType<typeof failover.recordRunOutcome>>;
+    try {
+      recorded = await failover.recordRunOutcome({
+        agent,
+        memberId: run.aiFailoverMemberId,
+        errorCode: run.errorCode ?? null,
+        errorMessage: run.error ?? null,
+        retryNotBefore: readTransientRecoveryContractFromRun(run)?.retryNotBefore ?? null,
+      });
+    } catch (err) {
+      logger.warn({ err, runId: run.id }, "failed to record model failover outcome");
+      return false;
+    }
+    if (recorded.action === "none") return false;
+    await appendRunEvent(run, {
+      eventType: "lifecycle",
+      stream: "system",
+      level: "warn",
+      message: recorded.action === "exhausted"
+        ? "Failover account is out of quota"
+        : "Failover account key was rejected; marked as needing attention",
+      payload: { memberId: run.aiFailoverMemberId, action: recorded.action, failoverAvailable: recorded.failoverAvailable },
+    });
+    if (!recorded.failoverAvailable) return false;
+    const scheduled = await scheduleBoundedRetryForRun(run, agent, {
+      retryReason: MODEL_FAILOVER_RETRY_REASON,
+      wakeReason: MODEL_FAILOVER_WAKE_REASON,
+      maxAttempts: MODEL_FAILOVER_MAX_ATTEMPTS,
+      delayMs: 0,
+    });
+    return scheduled.outcome === "scheduled";
+  }
 
   async function completeRun(input: CompleteHeartbeatRunInput) {
     const { run, agent, issueId, issueRef, signal, output, session, readFailureReportSecrets, adapterResult, sessionCodec, taskSessionForRun, sessionCompaction,
@@ -1004,6 +1051,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             },
           });
         }
+      } else if (outcome === "failed" && await scheduleModelFailoverRetry(livenessRun, agent)) {
+        // Due now on the next failover account (the scheduler promotes it once this
+        // run's cleanup releases the issue); skip the same-account quota wait.
       } else if (
         outcome === "failed" &&
         readTransientRecoveryContractFromRun(livenessRun)
@@ -1033,6 +1083,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           parseObject(livenessRun.contextSnapshot)
             .resumeSessionGoalHeartbeat === true,
       });
+
       if (!conversationSettled) {
         await handleIssueReviewPathDisposition(livenessRun);
         if (livenessRun.runtimeMode !== "native") {

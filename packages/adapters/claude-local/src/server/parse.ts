@@ -6,6 +6,7 @@ import {
   parseObject,
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
+import { THIRD_PARTY_PROVIDER_QUOTA_RE } from "@paperclipai/adapter-utils/provider-quota-patterns";
 
 // The legacy login-prompt markers. The Claude CLI prints these words when it
 // asks the user to log in. The detector matches them against any probe output
@@ -592,5 +593,5 @@ export function isClaudeProviderQuotaError(input: {
 
   const haystack = buildClaudeTransientHaystack(input);
   if (!haystack) return false;
-  return CLAUDE_PROVIDER_QUOTA_RE.test(haystack);
+  return CLAUDE_PROVIDER_QUOTA_RE.test(haystack) || THIRD_PARTY_PROVIDER_QUOTA_RE.test(haystack);
 }
