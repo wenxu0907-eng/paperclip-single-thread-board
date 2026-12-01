@@ -91,7 +91,7 @@ function encodeClaudeProjectDir(absoluteDir: string): string {
  * project-working agent the cwd is the project workspace dir, so this is how the
  * (shared) project-scoped memory is located.
  */
-function harnessMemoryDirForCwd(absoluteCwd: string): string {
+export function harnessMemoryDirForCwd(absoluteCwd: string): string {
   return path.join(resolveClaudeConfigDir(), "projects", encodeClaudeProjectDir(absoluteCwd), "memory");
 }
 

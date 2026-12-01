@@ -19,7 +19,7 @@ vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: { list: vi.fn(async (
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const member = (over: Partial<AiFailoverMember>): AiFailoverMember => ({
-  id: "m", companyId: "company", position: 0, connectionId: null, grantId: null, provider: null, method: null, label: "Member",
+  id: "m", companyId: "company", position: 0, harness: "claude_local", connectionId: null, grantId: null, provider: null, method: null, label: "Member",
   model: null, enabled: true, exhaustedUntil: null, needsAttention: false, lastErrorCode: null, lastError: null, lastUsedAt: null,
   status: "active", createdAt: "", updatedAt: "", ...over,
 });
@@ -27,6 +27,7 @@ const data: AiFailoverListResponse = {
   members: [
     member({ id: "a", position: 0, connectionId: "c3", grantId: "g3", label: "Claude Max" }),
     member({ id: "b", position: 1, label: "Broken", status: "needs_attention", needsAttention: true, lastError: "Invalid key" }),
+    member({ id: "c", position: 2, harness: "gemini_local", label: "Gemini CLI (local login)", model: "gemini-2.5-pro" }),
   ],
   agents: [
     { agentId: "x", name: "Coder", adapterType: "claude_local", eligible: true, failover: { mode: "custom", memberIds: ["b"] } },
@@ -48,22 +49,23 @@ const button = (row: Element, text: string) => Array.from(row.querySelectorAll("
 
 it("lists members with status chips and reorders with the full id list", async () => {
   const rows = container.querySelectorAll('[data-testid="ai-failover-row"]');
-  expect(rows).toHaveLength(2);
-  expect([...container.querySelectorAll('[data-testid="ai-failover-status"]')].map((c) => c.textContent)).toEqual(["Active", "Needs attention"]);
+  expect(rows).toHaveLength(3);
+  expect([...container.querySelectorAll('[data-testid="ai-failover-status"]')].map((c) => c.textContent)).toEqual(["Active", "Needs attention", "Active"]);
+  expect(rows[2]!.textContent).toContain("Gemini CLI · gemini-2.5-pro · memory via snapshot");
   expect(rows[1]!.textContent).toContain("Invalid key");
   expect(button(rows[0]!, "Reset status")).toBeUndefined();
   await act(async () => button(rows[1]!, "Move Broken up").click());
-  expect(aiConnectionFailoverApi.reorder).toHaveBeenCalledWith("company", ["b", "a"]);
+  expect(aiConnectionFailoverApi.reorder).toHaveBeenCalledWith("company", ["b", "a", "c"]);
   await act(async () => button(rows[1]!, "Reset status").click());
   expect(aiConnectionFailoverApi.update).toHaveBeenCalledWith("company", "b", { resetHealth: true });
   await act(async () => button(rows[0]!, "Test").click());
   expect(container.textContent).toContain("Looks good");
 });
 
-it("offers only unused anthropic connections and prefills the model", async () => {
+it("offers only unused anthropic connections and CLI logins, and prefills the model", async () => {
   const form = container.querySelector('[data-testid="ai-failover-add-form"]')!;
   const select = form.querySelector("select")!;
-  expect([...select.options].map((o) => o.textContent)).toEqual(["Choose an account…", "Kimi"]);
+  expect([...select.options].map((o) => o.textContent)).toEqual(["Choose an account…", "Kimi", "Codex CLI (local login)"]);
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, "g1");
     select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -73,12 +75,24 @@ it("offers only unused anthropic connections and prefills the model", async () =
   expect(aiConnectionFailoverApi.create).toHaveBeenCalledWith("company", { connectionId: "c1", grantId: "g1", label: "Kimi", model: "kimi-k2.5" });
 });
 
+it("adds the Codex CLI login as a cross-harness member", async () => {
+  const form = container.querySelector('[data-testid="ai-failover-add-form"]')!;
+  const select = form.querySelector("select")!;
+  const codex = [...select.options].find((o) => o.textContent === "Codex CLI (local login)")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select, codex.value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(aiConnectionFailoverApi.create).toHaveBeenCalledWith("company", { harness: "codex_local" });
+});
+
 it("lets eligible agents choose a custom order and mutes others", async () => {
   const rows = container.querySelectorAll('[data-testid="ai-failover-agent-row"]');
   expect(rows[1]!.textContent).toContain("Claude Code agents only");
   expect(rows[1]!.querySelector("select")).toBeNull();
   const boxes = rows[0]!.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
-  expect([...boxes].map((b) => b.checked)).toEqual([false, true]);
+  expect([...boxes].map((b) => b.checked)).toEqual([false, true, false]);
   await act(async () => boxes[0]!.click());
   expect(aiConnectionFailoverApi.setAgent).toHaveBeenCalledWith("company", "x", { mode: "custom", memberIds: ["a", "b"] });
 });

@@ -106,6 +106,23 @@ describeEmbeddedPostgres("ai connection failover routes", () => {
     expect(JSON.stringify(listed.body)).not.toContain("sk-kimi-secret");
   });
 
+  it("adds Codex and Gemini local-login members, one per harness", async () => {
+    const { app, companyId, kimi } = await setup();
+    const codex = await request(app).post(`/companies/${companyId}/ai-connection-failover`)
+      .send({ harness: "codex_local", model: "gpt-5.3-codex" }).expect(201);
+    expect(codex.body).toMatchObject({ harness: "codex_local", connectionId: null, label: "Codex CLI (local login)", model: "gpt-5.3-codex", status: "active" });
+    await request(app).post(`/companies/${companyId}/ai-connection-failover`).send({ harness: "codex_local" }).expect(422);
+    await request(app).post(`/companies/${companyId}/ai-connection-failover`)
+      .send({ harness: "gemini_local", connectionId: kimi.connectionId, grantId: kimi.grantId }).expect(400);
+    const gemini = await request(app).post(`/companies/${companyId}/ai-connection-failover`).send({ harness: "gemini_local" }).expect(201);
+    expect(gemini.body).toMatchObject({ harness: "gemini_local", label: "Gemini CLI (local login)", position: 1 });
+    // A CLI login is not the agent's own setup, so that can still be added.
+    const own = await request(app).post(`/companies/${companyId}/ai-connection-failover`).send({}).expect(201);
+    expect(own.body).toMatchObject({ harness: "claude_local", connectionId: null });
+    const tested = await request(app).post(`/companies/${companyId}/ai-connection-failover/${codex.body.id}/test`).expect(200);
+    expect(tested.body).toMatchObject({ ok: null, status: "active" });
+  });
+
   it("drops members whose connection grant was deleted", async () => {
     const { app, companyId, kimi } = await setup();
     await request(app).post(`/companies/${companyId}/ai-connection-failover`).send({ label: "Own setup" }).expect(201);

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   aiFailoverLineage,
+  createAiFailoverMemberSchema,
   deriveAiFailoverMemberStatus,
+  isAiFailoverCrossHarness,
+  normalizeAiFailoverHarness,
   orderAiFailoverMembersForAgent,
   readSubscriptionFailoverSetting,
   selectAiFailoverMember,
@@ -62,5 +65,28 @@ describe("aiFailoverLineage", () => {
     expect(aiFailoverLineage(null)).toBe("default");
     expect(aiFailoverLineage({ connectionId: null, grantId: null })).toBe("default");
     expect(aiFailoverLineage({ connectionId: "c", grantId: "g" })).toBe("connection:c:g");
+  });
+});
+
+describe("cross-harness members (COM-546)", () => {
+  it("gives each CLI harness its own session lineage, separate from the agent's own setup", () => {
+    expect(aiFailoverLineage({ connectionId: null, grantId: null, harness: "codex_local" })).toBe("harness:codex_local");
+    expect(aiFailoverLineage({ connectionId: null, grantId: null, harness: "gemini_local" })).toBe("harness:gemini_local");
+    expect(aiFailoverLineage({ connectionId: null, grantId: null, harness: "claude_local" })).toBe("default");
+    expect(aiFailoverLineage({ connectionId: null, grantId: null })).toBe("default");
+  });
+
+  it("treats unknown harness values as Claude Code", () => {
+    expect(normalizeAiFailoverHarness("codex_local")).toBe("codex_local");
+    expect(normalizeAiFailoverHarness("cursor_local")).toBe("claude_local");
+    expect(normalizeAiFailoverHarness(undefined)).toBe("claude_local");
+    expect(isAiFailoverCrossHarness("gemini_local")).toBe(true);
+    expect(isAiFailoverCrossHarness(null)).toBe(false);
+  });
+
+  it("only accepts local-login members for Codex and Gemini", () => {
+    expect(createAiFailoverMemberSchema.safeParse({ harness: "codex_local" }).success).toBe(true);
+    expect(createAiFailoverMemberSchema.safeParse({ harness: "gemini_local", connectionId: kimi, grantId: deepseek }).success).toBe(false);
+    expect(createAiFailoverMemberSchema.safeParse({ harness: "claude_local", connectionId: kimi, grantId: deepseek }).success).toBe(true);
   });
 });

@@ -314,6 +314,38 @@ export function detectGeminiQuotaExhausted(input: {
   return { exhausted };
 }
 
+const GEMINI_RETRY_DELAY_RES: ReadonlyArray<RegExp> = [
+  /(?:retry|try again)\s+in\s+(?<seconds>\d+(?:\.\d+)?)\s*s\b/i,
+  /"retryDelay"\s*:\s*"(?<seconds>\d+(?:\.\d+)?)s"/i,
+  /reset(?:s)?\s+(?:after|in)\s+(?:(?<h>\d+)\s*h)?\s*(?:(?<m>\d+)\s*m(?:in)?)?\s*(?:(?<s>\d+)\s*s)?/i,
+];
+
+/** When Gemini says the quota resets, if it says so. */
+export function extractGeminiRetryNotBefore(text: string, now: Date): Date | null {
+  for (const re of GEMINI_RETRY_DELAY_RES) {
+    const groups = re.exec(text)?.groups;
+    if (!groups) continue;
+    const seconds = groups.seconds !== undefined
+      ? Number(groups.seconds)
+      : Number(groups.h ?? 0) * 3600 + Number(groups.m ?? 0) * 60 + Number(groups.s ?? 0);
+    if (Number.isFinite(seconds) && seconds > 0) return new Date(now.getTime() + Math.ceil(seconds) * 1000);
+  }
+  return null;
+}
+
+/**
+ * Provider-quota classification for a failed Gemini turn (CLI or ACP), so model
+ * failover and the quota hold see `provider_quota` instead of a generic failure.
+ */
+export function classifyGeminiQuotaFailure(
+  text: string,
+  now: Date,
+): { errorCode: "provider_quota"; errorFamily: "provider_quota"; retryNotBefore?: string } | null {
+  if (!text || !GEMINI_QUOTA_EXHAUSTED_RE.test(text)) return null;
+  const retryNotBefore = extractGeminiRetryNotBefore(text, now)?.toISOString();
+  return { errorCode: "provider_quota", errorFamily: "provider_quota", ...(retryNotBefore ? { retryNotBefore } : {}) };
+}
+
 export function isGeminiTurnLimitResult(
   parsed: Record<string, unknown> | null | undefined,
   exitCode?: number | null,

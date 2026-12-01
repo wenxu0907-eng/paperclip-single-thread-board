@@ -319,9 +319,14 @@ import {
   prepareManagedAiRuntime,
   assertManagedAiProjectAuth,
 } from "./ai-connection-runtime.js";
-import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection, type AiFailoverHarness } from "@paperclipai/shared";
 import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
 import { aiConnectionFailoverService, previousAiFailoverLineage } from "./ai-connection-failover.js";
+import {
+  applyFailoverMemoryBridge,
+  buildCrossHarnessAdapterConfig,
+  stripCrossHarnessOverrides,
+} from "./ai-connection-failover-harness.js";
 import {
   getExecutionBlocker,
 } from "./execution-blocker.js";
@@ -2342,7 +2347,7 @@ export function heartbeatService(
         }
       }
       const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
-      const sessionCodec = getAdapterSessionCodec(agent.adapterType);
+      let sessionCodec = getAdapterSessionCodec(agent.adapterType);
       const issueId = readNonEmptyString(context.issueId);
       let freshWorkspace = await timePreparation("workspace_selection", async () => {
         const readiness = await readFreshWorkspaceReadiness(db, run);
@@ -2729,7 +2734,7 @@ export function heartbeatService(
         context.executionPolicy = retainedTrust.executionPolicy;
       }
       let config = parseObject(agent.adapterConfig);
-      const taskSession = taskKey
+      let taskSession = taskKey
         ? await getTaskSession(
             agent.companyId,
             agent.id,
@@ -2815,6 +2820,9 @@ export function heartbeatService(
       }
       // Model failover (COM-545): an opted-in claude_local agent runs on the first usable
       // account in the company's failover order. A "default" member keeps the agent's own setup.
+      // COM-546: a Codex/Gemini member switches this run's harness and turns on the memory bridge.
+      let crossHarnessFailover: { harness: Exclude<AiFailoverHarness, "claude_local">; ownAdapterConfig: Record<string, unknown> } | null = null;
+      const ownAdapterType = agent.adapterType;
       if (requestedAiBinding?.mode !== "router" && !preconfiguredHome) {
         const failoverSelection = await aiConnectionFailoverService(db).resolveForRun({ agent }).catch((err: unknown) => {
           logger.warn({ err, runId: run.id }, "model failover selection failed; using the agent's own AI connection");
@@ -2822,12 +2830,30 @@ export function heartbeatService(
         });
         if (failoverSelection) {
           const member = failoverSelection.member;
-          if (failoverSelection.binding) aiBinding = failoverSelection.binding;
-          if (failoverSelection.model) {
-            config = { ...config, model: failoverSelection.model };
-            agent = { ...agent, adapterConfig: config };
+          const harness = failoverSelection.harness;
+          if (harness !== "claude_local") {
+            // Another CLI on its local login: the agent's Claude connection and Claude-only settings don't apply.
+            crossHarnessFailover = { harness, ownAdapterConfig: config };
+            aiBinding = undefined;
+            config = buildCrossHarnessAdapterConfig(config, harness, failoverSelection.model);
+            agent = { ...agent, adapterType: harness, adapterConfig: config };
+            if (issueAssigneeOverrides?.adapterConfig) {
+              issueAssigneeOverrides = { ...issueAssigneeOverrides, adapterConfig: stripCrossHarnessOverrides(issueAssigneeOverrides.adapterConfig) };
+            }
+            // Sessions are stored per harness; read and write this harness's session for the task.
+            sessionCodec = getAdapterSessionCodec(harness);
+            taskSession = taskKey ? await getTaskSession(agent.companyId, agent.id, harness, taskKey) : null;
+          } else {
+            if (failoverSelection.binding) aiBinding = failoverSelection.binding;
+            if (failoverSelection.model) {
+              config = { ...config, model: failoverSelection.model };
+              agent = { ...agent, adapterConfig: config };
+            }
           }
-          context.aiFailoverSelection = { memberId: member.id, label: member.label, lineage: failoverSelection.lineage, model: failoverSelection.model };
+          context.aiFailoverSelection = {
+            memberId: member.id, label: member.label, lineage: failoverSelection.lineage, model: failoverSelection.model,
+            harness, effectiveAdapterType: agent.adapterType,
+          };
           // A session from another account can't be resumed here, even on an explicit resume.
           const previousLineage = await previousAiFailoverLineage(db, { agentId: agent.id, runId: run.id, taskKey });
           if (previousLineage !== null && previousLineage !== failoverSelection.lineage) {
@@ -2838,9 +2864,12 @@ export function heartbeatService(
           } else {
             delete context.aiFailoverSwitchedFrom;
           }
-          await db.update(heartbeatRuns).set({ aiFailoverMemberId: member.id }).where(eq(heartbeatRuns.id, run.id));
+          await db.update(heartbeatRuns).set({
+            aiFailoverMemberId: member.id,
+            effectiveAdapterType: agent.adapterType !== ownAdapterType ? agent.adapterType : null,
+          }).where(eq(heartbeatRuns.id, run.id));
           await aiConnectionFailoverService(db).markUsed(member.id).catch(() => undefined);
-          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: `Using failover account "${member.label}"`, payload: { memberId: member.id, model: config.model, switchedFrom: context.aiFailoverSwitchedFrom ?? null } });
+          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: `Using failover account "${member.label}"`, payload: { memberId: member.id, model: config.model, harness, switchedFrom: context.aiFailoverSwitchedFrom ?? null } });
         } else {
           delete context.aiFailoverSelection;
           delete context.aiFailoverSwitchedFrom;
@@ -3454,6 +3483,10 @@ export function heartbeatService(
         },
         evaluateSessionCompaction,
       });
+      await applyFailoverMemoryBridge({
+        context, agentId: agent.id, ownAdapterType, crossHarnessFailover,
+        resumedSession: Boolean(runtimeForAdapter.sessionId || runtimeForAdapter.sessionParams),
+      }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "memory bridge preparation failed"));
 
       const runOutput = createHeartbeatRunOutput(db, {
         run, runId, issueId, runLogStore, identityRedactor, secretKeys,

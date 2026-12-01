@@ -6,6 +6,8 @@ export const aiConnectionFailoverMembers = pgTable("ai_connection_failover_membe
   id: uuid("id").primaryKey().defaultRandom(),
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   position: integer("position").notNull().default(0),
+  // claude_local | codex_local | gemini_local (COM-546). Cross-harness members use that CLI's local login.
+  harness: text("harness").notNull().default("claude_local"),
   // Both null = the agent's own default setup (e.g. the local Claude Code login).
   // No FKs: connection tables are rebuilt by connection migrations; the service
   // drops members whose connection or grant no longer exists.

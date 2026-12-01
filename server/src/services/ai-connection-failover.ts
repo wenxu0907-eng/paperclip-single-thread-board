@@ -2,16 +2,20 @@ import { and, asc, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, aiConnectionFailoverMembers, connectionGrants, heartbeatRuns, toolConnections } from "@paperclipai/db";
 import {
+  AI_FAILOVER_CROSS_HARNESS_LABELS,
   aiConnectionMetadataSchema,
   aiFailoverLineage,
   deriveAiFailoverMemberStatus,
   isAiConnectionFailoverAdapterType,
+  isAiFailoverCrossHarness,
+  normalizeAiFailoverHarness,
   orderAiFailoverMembersForAgent,
   readSubscriptionFailoverSetting,
   selectAiFailoverMember,
   type AiAuthMethod,
   type AiConnectionBinding,
   type AiFailoverAgentOptIn,
+  type AiFailoverHarness,
   type AiFailoverMember,
   type AiProvider,
   type CreateAiFailoverMember,
@@ -29,6 +33,16 @@ export const AI_FAILOVER_DEFAULT_EXHAUSTION_MS = 60 * 60 * 1000;
 
 const DEFAULT_MEMBER_LABEL = "Agent's own setup (e.g. local Claude login)";
 
+/**
+ * Failures that mean a cross-harness member's local CLI login or engine is
+ * broken. They don't fix themselves, so the member is parked, not retried.
+ */
+const CROSS_HARNESS_NEEDS_ATTENTION_CODES = new Set([
+  "gemini_auth_required", "acpx_auth_required", "adapter_engine_unavailable",
+  // Codex login refresh failures (codex-local parse.ts classifyCodexAuthRefreshFailure).
+  "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated",
+]);
+
 function firstRoutingModel(models: ReadonlyArray<string | { id: string }> | undefined): string | null {
   const first = models?.[0];
   if (!first) return null;
@@ -45,6 +59,7 @@ export function toAiFailoverMemberApi(row: AiFailoverMemberRow, now: Date = new 
     id: row.id,
     companyId: row.companyId,
     position: row.position,
+    harness: normalizeAiFailoverHarness(row.harness),
     connectionId: row.connectionId,
     grantId: row.grantId,
     provider: (row.provider as AiProvider | null) ?? null,
@@ -108,6 +123,8 @@ export async function previousAiFailoverLineage(
 
 export interface AiFailoverRunSelection {
   member: AiFailoverMemberRow;
+  /** Harness this run executes on; differs from the agent's adapter type for Codex/Gemini members. */
+  harness: AiFailoverHarness;
   /** null = run on the agent's own binding (the "default" member). */
   binding: AiConnectionBinding | null;
   model: string | null;
@@ -152,8 +169,22 @@ export function aiConnectionFailoverService(db: Db, deps: { fetchImpl?: typeof f
     const existing = await list(companyId);
     const position = existing.length > 0 ? Math.max(...existing.map((row) => row.position)) + 1 : 0;
     let values: typeof aiConnectionFailoverMembers.$inferInsert;
-    if (!input.connectionId || !input.grantId) {
-      if (existing.some((row) => !row.connectionId)) {
+    const harness = normalizeAiFailoverHarness(input.harness);
+    if (isAiFailoverCrossHarness(harness)) {
+      // v1 supports one local CLI login per harness.
+      if (existing.some((row) => row.harness === harness)) {
+        throw unprocessable(`The list already contains ${AI_FAILOVER_CROSS_HARNESS_LABELS[harness as Exclude<AiFailoverHarness, "claude_local">]}`);
+      }
+      values = {
+        companyId,
+        position,
+        harness,
+        label: input.label ?? AI_FAILOVER_CROSS_HARNESS_LABELS[harness as Exclude<AiFailoverHarness, "claude_local">],
+        model: input.model ?? null,
+        enabled: input.enabled ?? true,
+      };
+    } else if (!input.connectionId || !input.grantId) {
+      if (existing.some((row) => !row.connectionId && !isAiFailoverCrossHarness(row.harness))) {
         throw unprocessable("The list already contains the agent's own setup");
       }
       values = {
@@ -317,6 +348,7 @@ export function aiConnectionFailoverService(db: Db, deps: { fetchImpl?: typeof f
     if (!member) return null;
     return {
       member,
+      harness: normalizeAiFailoverHarness(member.harness),
       binding: aiFailoverMemberBinding(member),
       model: member.model,
       lineage: aiFailoverLineage(member),
@@ -363,8 +395,11 @@ export function aiConnectionFailoverService(db: Db, deps: { fetchImpl?: typeof f
         : new Date(now.getTime() + AI_FAILOVER_DEFAULT_EXHAUSTION_MS);
       await markExhausted(member.id, { until, errorCode: input.errorCode, message: input.errorMessage });
       action = "exhausted";
-    } else if (input.errorCode === "claude_auth_required" && member.connectionId) {
-      // A rejected key does not fix itself; park it instead of looping on it.
+    } else if (
+      (input.errorCode === "claude_auth_required" && member.connectionId)
+      || (input.errorCode && isAiFailoverCrossHarness(member.harness) && CROSS_HARNESS_NEEDS_ATTENTION_CODES.has(input.errorCode))
+    ) {
+      // A rejected key or a missing CLI login does not fix itself; park it instead of looping on it.
       await markNeedsAttention(member.id, { errorCode: input.errorCode, message: input.errorMessage });
       action = "needs_attention";
     }
@@ -381,6 +416,10 @@ export function aiConnectionFailoverService(db: Db, deps: { fetchImpl?: typeof f
   /** 1-token Messages API request against a gateway member's endpoint. */
   async function test(existing: AiFailoverMemberRow, actor: { userId: string }) {
     const now = new Date();
+    if (isAiFailoverCrossHarness(existing.harness)) {
+      return { ok: null, status: deriveAiFailoverMemberStatus(existing, now), httpStatus: null,
+        message: "Uses this machine's CLI login. Paperclip checks it on every run and parks it if the login is missing." };
+    }
     const binding = aiFailoverMemberBinding(existing);
     if (!binding) {
       return { ok: null, status: deriveAiFailoverMemberStatus(existing, now), httpStatus: null,

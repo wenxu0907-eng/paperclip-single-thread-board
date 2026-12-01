@@ -12,7 +12,9 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import {
+  aiFailoverMemberDetail,
   aiFailoverSettingFromMode,
+  availableAiFailoverCliHarnesses,
   aiFailoverStatusChip,
   eligibleAiFailoverConnections,
   hasAiFailoverOwnSetupMember,
@@ -22,6 +24,7 @@ import {
 } from "@/lib/ai-connection-failover";
 
 const OWN_SETUP = "__own_setup__";
+const CLI_HARNESS_PREFIX = "__harness__:";
 
 const chipTone: Record<AiFailoverChipTone, string> = {
   green: "bg-green-500/15 text-green-700 dark:text-green-400",
@@ -57,6 +60,7 @@ export function AiConnectionFailoverPanel({ companyId }: { companyId: string }) 
   const ordered = useMemo(() => orderedIds.map((id) => members.find((m) => m.id === id)!), [orderedIds, members]);
   const eligibleConnections = eligibleAiFailoverConnections(connections.data?.connections ?? [], members);
   const ownSetupAvailable = !hasAiFailoverOwnSetupMember(members);
+  const cliHarnesses = availableAiFailoverCliHarnesses(members);
   const readOnly = connections.data ? connections.data.canManageConnections === false : false;
   const busy = run.isPending;
 
@@ -68,9 +72,11 @@ export function AiConnectionFailoverPanel({ companyId }: { companyId: string }) 
 
   const add = () => {
     const connection = eligibleConnections.find((c) => c.grantId === selection);
+    const cliHarness = cliHarnesses.find((entry) => `${CLI_HARNESS_PREFIX}${entry.harness}` === selection);
     const trimmed = model.trim();
     run.mutate(() => aiConnectionFailoverApi.create(companyId, {
       ...(connection ? { connectionId: connection.id, grantId: connection.grantId, label: connection.name } : {}),
+      ...(cliHarness ? { harness: cliHarness.harness } : {}),
       ...(trimmed ? { model: trimmed } : {}),
     }), { onSuccess: () => { setSelection(""); setModel(""); } });
   };
@@ -88,6 +94,7 @@ export function AiConnectionFailoverPanel({ companyId }: { companyId: string }) 
       <h2 id="ai-failover-heading" className="text-lg font-semibold">Model failover</h2>
       <p className="text-sm text-muted-foreground">
         When a Claude Code agent's account runs out of quota, Paperclip retries the task right away on the next account in this list. Agents opt in below.
+        Codex and Gemini run as a last resort on this machine's CLI login: they get a read-only snapshot of the agent's memory, and new facts are merged back on the next Claude run. Claude Code hooks don't run there.
       </p>
       {failover.isPending ? <QueryPlaceholder size="inline" label="Loading failover accounts" />
         : failoverView.kind === "error" ? <QueryErrorState size="inline" error={failover.error} action="load model failover" onRetry={failoverView.retry} retrying={failoverView.isFetching} />
@@ -104,7 +111,7 @@ export function AiConnectionFailoverPanel({ companyId }: { companyId: string }) 
                       <span className="w-5 text-sm tabular-nums text-muted-foreground">{index + 1}</span>
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-medium">{member.label}</div>
-                        <div className="truncate text-xs text-muted-foreground">{member.model ?? "Default model"}</div>
+                        <div className="truncate text-xs text-muted-foreground">{aiFailoverMemberDetail(member)}</div>
                       </div>
                       <span data-testid="ai-failover-status" className={cn("rounded-full px-2 py-0.5 text-xs font-medium", chipTone[chip.tone])}>{chip.label}</span>
                     </div>
@@ -141,7 +148,7 @@ export function AiConnectionFailoverPanel({ companyId }: { companyId: string }) 
               })}
             </ol>}
 
-          {!readOnly && (eligibleConnections.length > 0 || ownSetupAvailable) && (
+          {!readOnly && (eligibleConnections.length > 0 || ownSetupAvailable || cliHarnesses.length > 0) && (
             <form data-testid="ai-failover-add-form" className="flex flex-wrap items-end gap-2"
               onSubmit={(event) => { event.preventDefault(); event.stopPropagation(); if (selection) add(); }}>
               <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs text-muted-foreground">
@@ -151,6 +158,9 @@ export function AiConnectionFailoverPanel({ companyId }: { companyId: string }) 
                   {ownSetupAvailable && <option value={OWN_SETUP}>Agent's own setup (e.g. local Claude login)</option>}
                   {eligibleConnections.map((connection) => (
                     <option key={connection.grantId} value={connection.grantId}>{connection.name}</option>
+                  ))}
+                  {cliHarnesses.map((entry) => (
+                    <option key={entry.harness} value={`${CLI_HARNESS_PREFIX}${entry.harness}`}>{entry.label}</option>
                   ))}
                 </select>
               </label>

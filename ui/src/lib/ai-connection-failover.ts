@@ -1,4 +1,11 @@
-import type { AiFailoverMember, AiManagedConnectionSummary, SubscriptionFailoverSetting } from "@paperclipai/shared";
+import {
+  AI_FAILOVER_CROSS_HARNESS_LABELS,
+  isAiFailoverCrossHarness,
+  type AiFailoverHarness,
+  type AiFailoverMember,
+  type AiManagedConnectionSummary,
+  type SubscriptionFailoverSetting,
+} from "@paperclipai/shared";
 
 export type AiFailoverChipTone = "green" | "amber" | "red" | "grey";
 
@@ -82,6 +89,25 @@ export function eligibleAiFailoverConnections(
   return connections.filter((connection) => connection.provider === "anthropic" && !used.has(connection.grantId));
 }
 
-export function hasAiFailoverOwnSetupMember(members: readonly Pick<AiFailoverMember, "connectionId">[]): boolean {
-  return members.some((member) => member.connectionId === null);
+export function hasAiFailoverOwnSetupMember(members: readonly Pick<AiFailoverMember, "connectionId" | "harness">[]): boolean {
+  return members.some((member) => member.connectionId === null && !isAiFailoverCrossHarness(member.harness));
+}
+
+export type AiFailoverCliHarness = Exclude<AiFailoverHarness, "claude_local">;
+
+/** Codex / Gemini local logins not already in the list (one per harness). */
+export function availableAiFailoverCliHarnesses(
+  members: readonly Pick<AiFailoverMember, "harness">[],
+): Array<{ harness: AiFailoverCliHarness; label: string }> {
+  const used = new Set(members.map((member) => member.harness));
+  return (Object.keys(AI_FAILOVER_CROSS_HARNESS_LABELS) as AiFailoverCliHarness[])
+    .filter((harness) => !used.has(harness))
+    .map((harness) => ({ harness, label: AI_FAILOVER_CROSS_HARNESS_LABELS[harness] }));
+}
+
+/** Second line of a member row: the harness for CLI members, then the model. */
+export function aiFailoverMemberDetail(member: Pick<AiFailoverMember, "harness" | "model">): string {
+  const model = member.model ?? "Default model";
+  if (!isAiFailoverCrossHarness(member.harness)) return model;
+  return `${member.harness === "codex_local" ? "Codex CLI" : "Gemini CLI"} · ${model} · memory via snapshot`;
 }
