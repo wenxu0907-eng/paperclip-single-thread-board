@@ -1820,10 +1820,17 @@ export function routineService(
           : input.routine.updatedByAgentId ?? (input.routine.updatedByUserId ? null : input.routine.createdByAgentId));
       const interactionActorCompanyId = interactionActorAgentId ? await tx.select({ companyId: agents.companyId }).from(agents)
         .where(eq(agents.id, interactionActorAgentId)).then(rows => rows[0]?.companyId) : undefined;
+      // The issue is created and woken on other connections while this
+      // transaction holds the routine lock. An update lock on the parent here
+      // would block the child's FK check and both sides would wait forever
+      // (COM-555), so take a share lock, or none when create rechecks the same
+      // actor under its own lock (its update lock would wait on our share lock).
+      const createRechecksInteraction = Boolean(currentPluginInteractionOrigin())
+        || (input.source === "manual" && Boolean(input.actor?.agentId));
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        texts: [title, description ?? ""], lock: true });
+        texts: [title, description ?? ""], lock: createRechecksInteraction ? false : "share" });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
