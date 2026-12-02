@@ -180,4 +180,39 @@ describe("gemini_local ACP startup fallback", () => {
       await rm(cwd, { recursive: true, force: true });
     }
   });
+
+  it("reports Gemini quota exhaustion on the CLI engine as provider_quota", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "gemini-quota-"));
+    try {
+      runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+        exitCode: 1, signal: null, timedOut: false, stdout: "",
+        stderr: "[API Error: RESOURCE_EXHAUSTED: You have exhausted your daily quota. Please retry in 30s.]",
+        pid: 123, startedAt: new Date().toISOString(),
+      });
+      const before = Date.now();
+      const result = await execute(buildContext({ engine: "cli", cwd }));
+      expect(result.errorCode).toBe("provider_quota");
+      expect(result.errorFamily).toBe("provider_quota");
+      expect(Date.parse(result.retryNotBefore!)).toBeGreaterThanOrEqual(before + 30_000);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("puts the memory bridge from the session handoff into a fresh CLI prompt", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "gemini-memory-bridge-"));
+    const prompts: string[] = [];
+    try {
+      const ctx = buildContext({ engine: "cli", cwd });
+      await execute({
+        ...ctx,
+        context: { paperclipSessionHandoffMarkdown: "## Memory bridge (fallback run)\n\nNever deploy on Fridays." },
+        onMeta: async (meta) => { prompts.push(meta.prompt ?? ""); },
+      });
+      expect(prompts[0]).toContain("## Memory bridge (fallback run)");
+      expect(prompts[0]).toContain("Never deploy on Fridays.");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
 });

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Network, Monitor } from "lucide-react";
 import {
+  ANTHROPIC_COMPATIBLE_GATEWAY_PRESETS,
   aiProviderRoutingSchema,
   createAiConnectionSchema,
   type AiProvider,
@@ -123,6 +124,19 @@ export function AiProviderSetup({
     reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
   );
   const [apiKey, setApiKey] = useState("");
+  const [gatewayPresetId, setGatewayPresetId] = useState("");
+  const gatewayPreset = ANTHROPIC_COMPATIBLE_GATEWAY_PRESETS.find((p) => p.id === gatewayPresetId);
+  const showGatewayPresets = provider === "gateway" && !reconnect && (!initialProtocol || initialProtocol === "messages");
+  const applyGatewayPreset = (id: string) => {
+    setGatewayPresetId(id);
+    const preset = ANTHROPIC_COMPATIBLE_GATEWAY_PRESETS.find((p) => p.id === id);
+    if (!preset) return;
+    setProtocol("messages");
+    setBaseUrl(preset.baseUrl);
+    setAuth(preset.auth);
+    setModels(preset.models.join(", "));
+    save.reset();
+  };
   const client = useQueryClient();
   const accounts = useQuery({
     queryKey: ["ai-connections", companyId, agentId],
@@ -150,7 +164,9 @@ export function AiProviderSetup({
   const name =
     reconnect?.name ??
     `${ownership === "personal" ? "My" : "Company"} ${
-      provider === "gateway" && baseUrl
+      provider === "gateway" && gatewayPreset && baseUrl === gatewayPreset.baseUrl
+        ? gatewayPreset.label
+        : provider === "gateway" && baseUrl
         ? (() => {
             try {
               return new URL(baseUrl).hostname;
@@ -237,6 +253,7 @@ export function AiProviderSetup({
         setStep("connect");
         setApiKey("");
         setAuth("bearer");
+        setGatewayPresetId("");
         save.reset();
       }}
     />
@@ -331,6 +348,40 @@ export function AiProviderSetup({
         >
           {(provider === "gateway" || provider === "local") && (
             <>
+              {showGatewayPresets && (
+                <div className="space-y-2">
+                  <label className="block space-y-2 text-xs text-muted-foreground">
+                    Start from a preset
+                    <select
+                      aria-label="Start from a preset"
+                      className="h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                      value={gatewayPresetId}
+                      onChange={(e) => applyGatewayPreset(e.target.value)}
+                      disabled={save.isPending}
+                    >
+                      <option value="">Custom endpoint</option>
+                      {ANTHROPIC_COMPATIBLE_GATEWAY_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {gatewayPreset && (
+                    <p className="text-xs text-muted-foreground">
+                      Uses {gatewayPreset.label}’s Anthropic-compatible endpoint with a bearer API key.{" "}
+                      <a
+                        href={gatewayPreset.docsUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline underline-offset-4"
+                      >
+                        Setup guide
+                      </a>
+                    </p>
+                  )}
+                </div>
+              )}
               <label className="block space-y-2 text-xs text-muted-foreground">
                 Provider URL
                 <Input

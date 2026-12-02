@@ -138,3 +138,32 @@ it.each(["google", "openai", "anthropic", "xai"] as const)("allows an ordinary m
     await act(async () => root.unmount()); client.clear();
   }
 });
+
+it("fills a Messages API gateway from the Kimi preset and saves it as an Anthropic gateway", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(["ai-connections", "company", undefined], { canManageConnections: true, connections: [] });
+  client.setQueryData(["agents", "company", "provider-access"], []);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const setValue = async (element: Element, value: string) => act(async () => {
+    const proto = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(element, value);
+    element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+  });
+  vi.mocked(aiConnectionsApi.create).mockClear();
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><TooltipProvider><AiProviderSetup companyId="company" initialProvider="gateway" initialProtocol="messages" providerLabel="Messages API" onCancel={() => {}} onComplete={() => {}} /></TooltipProvider></QueryClientProvider>));
+    await setValue(container.querySelector('select[aria-label="Start from a preset"]')!, "kimi");
+    expect((container.querySelector('input[aria-label="Provider URL"]') as HTMLInputElement).value).toBe("https://api.moonshot.ai/anthropic");
+    expect(container.querySelector('a[href="https://platform.kimi.com/docs/guide/claude-code-kimi"]')).not.toBeNull();
+    await setValue(container.querySelector('input[aria-label="API key"]')!, "kimi-key");
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(aiConnectionsApi.create).toHaveBeenCalledWith("company", expect.objectContaining({
+      provider: "anthropic", method: "api_key", name: "Company Kimi (Moonshot)", apiKey: "kimi-key",
+      routing: expect.objectContaining({ kind: "gateway", protocol: "messages", auth: "bearer", baseUrl: "https://api.moonshot.ai/anthropic", models: [{ id: "kimi-k2.5" }] }),
+    }));
+  } finally {
+    await act(async () => root.unmount()); container.remove(); client.clear();
+  }
+});

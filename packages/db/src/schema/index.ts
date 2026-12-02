@@ -255,6 +255,7 @@ export * from "./grok_bot.js";
 
 export * from "./accounting.js";
 export * from "./ai_connection_routing.js";
+export * from "./ai_connection_failover.js";
 export { toolConnectionAppSnapshots } from "./tool_connection_app_snapshots.js";
 export { toolConnectionAppSyncs } from "./tool_connection_app_syncs.js";
 export { agentCommentary } from "./agent_commentary.js";

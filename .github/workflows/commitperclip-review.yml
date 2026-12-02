@@ -14,6 +14,10 @@ permissions:
 
 jobs:
   review:
+    # Fork guard (COM-528): this signs reviews with upstream's private
+    # COMMITPERCLIP_KEY, which a fork never has. pull_request_target always
+    # runs the default branch's copy, so without this every PR fails `review`.
+    if: github.repository == 'paperclipai/paperclip'
     # Community PR CI shares the GitHub-hosted queue. A CODEOWNER's own PR is
     # reviewed from the reserved AWS metadata fleet so it never waits there.
     # Same admission as ci-routing.yml; every other PR stays GitHub-hosted.

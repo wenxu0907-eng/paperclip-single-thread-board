@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyGeminiQuotaFailure,
   createGeminiJsonlParser,
   detectGeminiAuthRequired,
   isGeminiTransientNetworkError,
@@ -247,5 +248,27 @@ describe("Gemini accounting semantics", () => {
   it("preserves explicit zero and distinguishes absent prices", () => {
     expect(parseGeminiJsonl(JSON.stringify({ type: "result", total_cost_usd: 0 })).costUsd).toBe(0);
     expect(parseGeminiJsonl(JSON.stringify({ type: "result" })).costUsd).toBeNull();
+  });
+});
+
+describe("classifyGeminiQuotaFailure", () => {
+  const now = new Date("2026-12-01T12:00:00.000Z");
+
+  it("classifies quota exhaustion as provider_quota with the stated reset", () => {
+    expect(classifyGeminiQuotaFailure("RESOURCE_EXHAUSTED: Quota exceeded for metric. Please retry in 42.5s.", now)).toEqual({
+      errorCode: "provider_quota", errorFamily: "provider_quota", retryNotBefore: "2026-12-01T12:00:43.000Z",
+    });
+    expect(classifyGeminiQuotaFailure("You have exhausted your daily quota. Your quota will reset after 2h30m.", now)?.retryNotBefore)
+      .toBe("2026-12-01T14:30:00.000Z");
+    expect(classifyGeminiQuotaFailure('429 Too Many Requests {"retryDelay": "17s"}', now)?.retryNotBefore)
+      .toBe("2026-12-01T12:00:17.000Z");
+  });
+
+  it("omits the reset when Gemini doesn't state one, and ignores unrelated failures", () => {
+    expect(classifyGeminiQuotaFailure("Quota exceeded for quota metric 'Gemini 2.5 Pro Requests'", now)).toEqual({
+      errorCode: "provider_quota", errorFamily: "provider_quota",
+    });
+    expect(classifyGeminiQuotaFailure("Error: ENOENT no such file", now)).toBeNull();
+    expect(classifyGeminiQuotaFailure("", now)).toBeNull();
   });
 });

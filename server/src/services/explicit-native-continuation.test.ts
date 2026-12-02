@@ -177,6 +177,31 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(retryBlocked).toEqual(retry === null ? [] : [retry]);
   });
 
+  // COM-550: a legacy-runtime run cancelled at dispatch, before its adapter was
+  // invoked, has no process fields and no native identity. Retry then waited
+  // forever on "process_identity_missing" for a stop record nothing could write.
+  it.each([
+    { shape: "was cancelled before its adapter was invoked", event: null, blocked: null },
+    { shape: "was cancelled after its adapter was invoked", event: "adapter.invoke", blocked: "process_identity_missing" },
+    { shape: "was cancelled after a runner event", event: "session.started", blocked: "process_identity_missing" },
+  ])("routes input after a legacy run that $shape", async ({ event, blocked: expected }) => {
+    const f = await seed();
+    await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, f.agentId));
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.sourceRunId));
+    await db.update(issueRecoveryActions).set({ cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `legacy-execution:${f.sourceRunId}` }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", status: "cancelled", errorCode: "legacy_disposition_repair_suppressed",
+      processPid: null, nativeIssueId: null, startedAt: new Date("2026-09-11T09:59:58Z"), executionStage: "settled",
+      resultJson: { cancellation: { reason: "Disposition repair suppressed", source: "unknown", expected: false,
+        initiator: { type: "system" }, recordedAt: "2026-09-11T10:00:00Z" } } }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    if (event) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId,
+      seq: 1, eventType: event, stream: "system", level: "info", message: event, payload: {} });
+    const { result, blocked } = await readAdmission(f, false);
+    if (expected === null) expect(result).not.toBeNull();
+    else expect(result).toBeNull();
+    expect(blocked).toEqual(expected === null ? [] : [expected]);
+  });
+
   it("keeps admission and the complete locked session profile while omitting prompt data", async () => {
     const f = await seed();
     const payload = randomBytes(128 * 1024).toString("base64");

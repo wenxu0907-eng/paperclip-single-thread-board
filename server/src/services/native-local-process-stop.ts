@@ -11,6 +11,7 @@ import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-runtime/native-ses
 import os from "node:os";
 import { currentProcessSpaceHash, UNKNOWN_PROCESS_SPACE } from "./controller-process-identity.js";
 import { proveOwnerGone } from "./owner-proof.js";
+import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-process-start-events.js";
 export { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED };
@@ -292,6 +293,23 @@ export async function nativeRunNeverLaunched(db: Db, run: Pick<typeof heartbeatR
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     or(isNotNull(heartbeatRunEvents.sourceEventId),
       inArray(heartbeatRunEvents.eventType, ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED])),
+  )).limit(1);
+  return !launch;
+}
+
+/** A legacy-runtime run that settled before its adapter was invoked, e.g. one
+ * cancelled at dispatch. It has no process fields and no native identity, so
+ * no stop record can ever be written for it; without this, input after it
+ * waited forever on "process_identity_missing". Any invoke, launch request,
+ * identity record or runner event keeps the normal stop proofs. */
+export async function legacyRunNeverLaunched(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "runtimeMode" | "status" | "processPid" | "processGroupId" | "processStartedAt" |
+  "nativeSessionId" | "runnerInstanceId" | "nativeIssueId">): Promise<boolean> {
+  if (run.runtimeMode !== "legacy" || !SETTLED_RUN_STATUSES.includes(run.status) || run.processPid || run.processGroupId ||
+      run.processStartedAt || run.nativeSessionId || run.runnerInstanceId || run.nativeIssueId) return false;
+  const [launch] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    executionStartedEventPredicate(),
   )).limit(1);
   return !launch;
 }

@@ -25,6 +25,8 @@ import type {
   AcpxEngineExecutorOptions,
   AcpxRemoteManagedHomeContext,
   AcpxRemoteManagedHomeResult,
+  AcpxTerminalFailureClassification,
+  AcpxTerminalSessionFailure,
 } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import {
   asNumber,
@@ -33,6 +35,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "../index.js";
+import { classifyGeminiQuotaFailure } from "./parse.js";
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const packageRootDir = path.resolve(moduleDir, "../..");
@@ -241,9 +244,20 @@ async function prepareGeminiRemoteManagedHome(
   return { stagedRuntime, teardown: registerWorkspaceSyncBack(stagedRuntime) };
 }
 
+/** ACP turn failures that are Gemini quota exhaustion become `provider_quota`. */
+export function classifyGeminiTerminalSessionFailure(
+  failure: AcpxTerminalSessionFailure,
+  now: Date,
+): AcpxTerminalFailureClassification | null {
+  // Access failures carry auth wording ("not authenticated"), not quota; leave them generic.
+  if (failure.category === "access") return null;
+  return classifyGeminiQuotaFailure([failure.title, failure.details].filter(Boolean).join("\n"), now);
+}
+
 function withGeminiAcpDefaults(options: GeminiAcpExecutorOptions): AcpxEngineExecutorOptions {
   return {
     prepareRemoteManagedHome: prepareGeminiRemoteManagedHome,
+    classifyTerminalSessionFailure: classifyGeminiTerminalSessionFailure,
     ...options,
     adapterType: "gemini_local",
     moduleDir,
