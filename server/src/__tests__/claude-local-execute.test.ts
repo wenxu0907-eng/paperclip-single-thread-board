@@ -540,6 +540,44 @@ describe("claude execute", () => {
     }
   });
 
+  it("pins auto-memory to the memory dir the server set, and only then", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-exec-memory-"));
+    const { workspace, commandPath, capturePath, restore } = await setupExecuteEnv(root);
+    const memoryDir = path.join(root, "claude", "projects", "agent-home", "memory");
+    const runWith = async (claudeAgentMemoryDir: string | null) => {
+      await execute({
+        runId: `run-memory-${claudeAgentMemoryDir ? "pinned" : "default"}`,
+        agent: { id: "agent-1", companyId: "co-1", name: "Test", adapterType: "claude_local", adapterConfig: { engine: "cli" } },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          engine: "cli",
+          command: commandPath,
+          cwd: workspace,
+          env: { PAPERCLIP_TEST_CAPTURE_PATH: capturePath },
+          promptTemplate: "Do work.",
+        },
+        context: { paperclipWorkspace: { cwd: workspace, claudeAgentMemoryDir } },
+        authToken: "tok",
+        onLog: async () => {},
+        onMeta: async () => {},
+      });
+      return JSON.parse(await fs.readFile(capturePath, "utf-8")) as { argv: string[] };
+    };
+    try {
+      const pinned = await runWith(memoryDir);
+      const settingsIndex = pinned.argv.indexOf("--settings");
+      expect(settingsIndex).toBeGreaterThanOrEqual(0);
+      expect(JSON.parse(pinned.argv[settingsIndex + 1]!)).toEqual({ autoMemoryDirectory: memoryDir });
+      expect((await fs.stat(memoryDir)).isDirectory()).toBe(true);
+
+      const shared = await runWith(null);
+      expect(shared.argv).not.toContain("--settings");
+    } finally {
+      restore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("omits --append-system-prompt-file on a resumed session even when instructionsFile is set", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-exec-resume-"));
     const { workspace, commandPath, capturePath, restore } = await setupExecuteEnv(root);

@@ -466,6 +466,8 @@ import {
 import {
   resolveDefaultAgentWorkspaceDir,
 } from "../home-paths.js";
+import { claudeAgentMemoryDir } from "./agent-memory-files.js";
+import { isIsolatedTaskDirectoryPath } from "./isolated-task-directory.js";
 import {
   buildHeartbeatRunIssueComment,
 } from "./heartbeat-run-summary.js";
@@ -3431,6 +3433,13 @@ export function heartbeatService(
           await fs.mkdir(home, { recursive: true });
           return home;
         })(),
+        // Claude keys auto-memory by cwd, so a per-task directory would give the
+        // agent a fresh memory on every task. Pin those runs to the agent's one
+        // memory dir (the dir the Memories tab reads). Shared project and
+        // agent-home cwds keep Claude's default, which is already shared.
+        claudeAgentMemoryDir: isIsolatedTaskDirectoryPath(executionWorkspace.cwd)
+          ? claudeAgentMemoryDir(agent)
+          : null,
       };
       context.paperclipWorkspaces = buildRunWorkspaceHints(resolvedWorkspace);
       // Emit exactly one requested-vs-synced observability line for the referenced-project set. A run

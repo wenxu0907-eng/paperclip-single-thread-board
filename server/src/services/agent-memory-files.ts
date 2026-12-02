@@ -100,6 +100,32 @@ function resolveMemorySource(agent: AgentLike): AgentMemorySource {
   return adapter.startsWith("claude") ? "harness" : "para";
 }
 
+/**
+ * The one auto-memory dir a Claude agent should read and write, whatever cwd a
+ * run starts in. This is the dir the Memories tab reads. Per-task workspaces give
+ * every task its own cwd, and Claude keys auto-memory by cwd, so without pinning
+ * runs to this dir an agent's memory splits into one folder per task. Null for
+ * non-Claude agents (they use para memory) and for an invalid agent id.
+ */
+export function claudeAgentMemoryDir(agent: AgentLike): string | null {
+  if (resolveMemorySource(agent) !== "harness") return null;
+  try {
+    return agentHarnessMemoryDir(agent);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Claude harness auto-memory lives under ~/.claude/projects/<encode(cwd)>/memory,
+ * keyed by the process working dir. Honor a configured adapterConfig.cwd (custom
+ * project dir); otherwise use the default per-agent workspace. Throws on an
+ * invalid agent id.
+ */
+function agentHarnessMemoryDir(agent: AgentLike): string {
+  return harnessMemoryDirForCwd(agentConfiguredCwd(agent) ?? resolveDefaultAgentWorkspaceDir(agent.id));
+}
+
 function memoryFileKind(relativePath: string): AgentMemoryFileKind {
   return relativePath.toLowerCase().endsWith(".yaml") || relativePath.toLowerCase().endsWith(".yml")
     ? "yaml"
@@ -214,11 +240,13 @@ export function agentMemoryFileService() {
   }
 
   function harnessRootDir(agent: AgentLike): string {
-    // Claude harness auto-memory lives under ~/.claude/projects/<encode(cwd)>/memory,
-    // keyed by the process working dir. Honor a configured adapterConfig.cwd (custom
-    // project dir) so the Memories tab reads the same place the harness wrote to; only
-    // fall back to the default per-agent workspace when no cwd is configured.
-    return harnessMemoryDirForCwd(agentConfiguredCwd(agent) ?? paraRootDir(agent));
+    // The same dir claudeAgentMemoryDir pins Claude runs to, so the tab reads
+    // where the harness writes.
+    try {
+      return agentHarnessMemoryDir(agent);
+    } catch {
+      throw unprocessable("Invalid agent id for memory path", { code: "invalid_agent_id" });
+    }
   }
 
   function resolveRoot(agent: AgentLike, source: AgentMemorySource): string {

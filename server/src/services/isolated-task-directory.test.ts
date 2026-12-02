@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { materializeIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory } from "./isolated-task-directory.js";
+import { isIsolatedTaskDirectoryPath, materializeIsolatedTaskDirectory, shouldUseIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { prepareSandboxManagedRuntime, type SandboxManagedRuntimeClient, type SandboxSyncOperation } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 
 const execFile = promisify(execFileCallback);
@@ -50,6 +50,18 @@ describe("isolated task directories", () => {
     vi.stubEnv("PAPERCLIP_HOME", root);
     return { companyId: "company-1", issueId: "issue-1" };
   }
+
+  it("recognizes only materialized task directories as per-task paths", async () => {
+    const identity = await setup();
+    const cwd = await materializeIsolatedTaskDirectory(identity);
+    const attempt = await materializeIsolatedTaskDirectory({ ...identity, attemptId: "attempt-1" });
+    expect(isIsolatedTaskDirectoryPath(cwd)).toBe(true);
+    expect(isIsolatedTaskDirectoryPath(attempt)).toBe(true);
+    expect(isIsolatedTaskDirectoryPath(path.join(cwd, "sub"))).toBe(false);
+    expect(isIsolatedTaskDirectoryPath(path.dirname(cwd))).toBe(false);
+    expect(isIsolatedTaskDirectoryPath(path.join(root!, "instances", "default", "projects", "c", "p", "_default"))).toBe(false);
+    expect(isIsolatedTaskDirectoryPath(null)).toBe(false);
+  });
 
   it("retains a task's files across turns without sharing them with another task or company", async () => {
     const identity = await setup();

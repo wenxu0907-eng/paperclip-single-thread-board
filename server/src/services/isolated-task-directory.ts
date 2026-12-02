@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
@@ -20,6 +21,24 @@ export function shouldUseIsolatedTaskDirectory(input: {
     && !input.projectWorkspaceId
     // Never discard an explicit repository/branch requirement or setup hook.
     && input.workspaceStrategies.every((value) => Object.keys(parseObject(value)).length === 0);
+}
+
+/** True when `cwd` is a per-task directory materialized by materializeIsolatedTaskDirectory. */
+export function isIsolatedTaskDirectoryPath(cwd: string | null | undefined): boolean {
+  if (!cwd || !path.isAbsolute(cwd)) return false;
+  const root = path.resolve(resolvePaperclipInstanceRoot());
+  // Materialized paths are realpaths, so also compare against the resolved root.
+  let realRoot = root;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    // A missing root has no task directories under it either way.
+  }
+  return [root, realRoot].some((base) => {
+    const segments = path.relative(base, path.resolve(cwd)).split(path.sep);
+    return (segments[0] === "isolated-workspaces" && segments.length === 3)
+      || (segments[0] === "isolated-workspace-attempts" && segments.length === 4);
+  });
 }
 
 /** Stable across turns, separate from project roots and shared agent homes. */

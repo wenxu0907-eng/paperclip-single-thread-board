@@ -4,6 +4,7 @@ import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/op
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
 import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
+import { resolveClaudeAutoMemoryDirectory } from "../claude-auto-memory.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
 import { emitStartupReuse, environmentStartupReuse, summarizeStartupReuse, type StartupReuseReason } from "../startup-reuse.js";
 import { withAdapterExecutionPhase, type AdapterExecutionPhase } from "../execution-phase.js";
@@ -1650,6 +1651,7 @@ interface PaperclipClaudeSettingsResult {
   additionalDirectories: string[];
   defaultMode: string;
   overrodeDontAsk: boolean;
+  autoMemoryDirectory: string | null;
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1662,12 +1664,16 @@ function uniqueSorted(values: Array<string | null | undefined>): string[] {
 // `~/.claude/settings.json` (e.g. `defaultMode: "dontAsk"`, which silently
 // denies every non-allowlisted tool and never reaches `canUseTool`), and we
 // widen the SDK's Read sandbox to include the Paperclip state dirs the agent
-// needs to talk to its own control plane.
+// needs to talk to its own control plane. `autoMemoryDirectory` is
+// Paperclip-owned: written when the run pins auto-memory (see
+// resolveClaudeAutoMemoryDirectory), removed otherwise so a stale pin never
+// outlives the run that needed it.
 async function writePaperclipClaudeSettings(input: {
   cwd: string;
   stateDir: string;
   agentHome: string;
   companyId: string;
+  autoMemoryDirectory: string | null;
 }): Promise<PaperclipClaudeSettingsResult> {
   const filePath = path.join(input.cwd, ".claude", "settings.local.json");
   const instanceRoot = defaultPaperclipInstanceDir();
@@ -1723,6 +1729,12 @@ async function writePaperclipClaudeSettings(input: {
     defaultMode,
   };
   const next: Record<string, unknown> = { ...existing, permissions: nextPermissions };
+  if (input.autoMemoryDirectory) {
+    await fs.mkdir(input.autoMemoryDirectory, { recursive: true });
+    next.autoMemoryDirectory = input.autoMemoryDirectory;
+  } else {
+    delete next.autoMemoryDirectory;
+  }
   await writeFileAtomically({
     target: filePath,
     contents: `${JSON.stringify(next, null, 2)}\n`,
@@ -1734,6 +1746,7 @@ async function writePaperclipClaudeSettings(input: {
     additionalDirectories: mergedAdditionalDirectories,
     defaultMode,
     overrodeDontAsk,
+    autoMemoryDirectory: input.autoMemoryDirectory,
   };
 }
 
@@ -2181,11 +2194,15 @@ async function buildRuntime(input: {
       // still receives this run's actual AGENT_HOME.
       agentHome: asString(workspaceContext.agentHomeForPermissions, agentHome),
       companyId: agent.companyId,
+      // A host path means nothing inside a remote sandbox.
+      autoMemoryDirectory: executionTargetIsRemote ? null : resolveClaudeAutoMemoryDirectory(workspaceContext),
     });
     skillCommandNotes.push(
       `Wrote Paperclip-managed Claude settings to ${paperclipClaudeSettings.filePath} (defaultMode=${paperclipClaudeSettings.defaultMode}${
         paperclipClaudeSettings.overrodeDontAsk ? "; overrode user dontAsk" : ""
-      }, +${paperclipClaudeSettings.additionalDirectories.length} read root(s), +${paperclipClaudeSettings.allow.length} allow rule(s)).`,
+      }, +${paperclipClaudeSettings.additionalDirectories.length} read root(s), +${paperclipClaudeSettings.allow.length} allow rule(s)${
+        paperclipClaudeSettings.autoMemoryDirectory ? `; auto-memory pinned to ${paperclipClaudeSettings.autoMemoryDirectory}` : ""
+      }).`,
     );
   } else if (acpxAgent === "codex") {
     // Step 2 — codex-home.seed: the codex managed-home + skills preparation.

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { agentMemoryFileService } from "../services/agent-memory-files.js";
+import { agentMemoryFileService, claudeAgentMemoryDir } from "../services/agent-memory-files.js";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
 
 const AGENT = { id: "agent-1", companyId: "company-1" };
@@ -89,6 +89,19 @@ describe("agent memory file service", () => {
       await fs.rm(dir, { recursive: true, force: true });
       cleanupDirs.delete(dir);
     }));
+  });
+
+  it("pins Claude runs to the same dir the Memories tab reads", async () => {
+    const memoryDir = harnessMemoryDir(claudeConfigDir, CLAUDE_AGENT.id);
+    expect(claudeAgentMemoryDir(CLAUDE_AGENT)).toBe(memoryDir);
+    await seedHarness(memoryDir);
+    const overview = await svc.getOverview(CLAUDE_AGENT);
+    expect(overview.harnessFacts.map((file) => file.relativePath)).toContain("company.md");
+  });
+
+  it("pins nothing for non-Claude agents", () => {
+    expect(claudeAgentMemoryDir(CODEX_AGENT)).toBeNull();
+    expect(claudeAgentMemoryDir(AGENT)).toBeNull();
   });
 
   it("returns an empty overview when the home dir does not exist", async () => {
