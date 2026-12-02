@@ -118,6 +118,8 @@ import { and, eq } from "drizzle-orm";
 import {
   createDb,
   ensurePostgresDatabase,
+  ensurePostgresIdleTransactionTimeout,
+  EMBEDDED_IDLE_IN_TRANSACTION_TIMEOUT,
   formatEmbeddedPostgresError,
   getPostgresDataDirectory,
   inspectMigrations,
@@ -734,6 +736,10 @@ async function startServerWithDatabaseTeardown(
     if (dbStatus === "created") {
       logger.info("Created embedded PostgreSQL database: paperclip");
     }
+    // A leaked transaction once held issue locks for hours (COM-555). New
+    // connections roll back after this long idle inside a transaction.
+    await ensurePostgresIdleTransactionTimeout(embeddedAdminConnectionString, "paperclip");
+    logger.info(`Embedded PostgreSQL idle_in_transaction_session_timeout=${EMBEDDED_IDLE_IN_TRANSACTION_TIMEOUT}`);
   
     const embeddedConnectionString = `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;
     const shouldAutoApplyFirstRunMigrations = !clusterAlreadyInitialized || dbStatus === "created";

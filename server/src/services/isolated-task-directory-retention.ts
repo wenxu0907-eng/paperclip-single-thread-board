@@ -1,3 +1,4 @@
+import { withIdleTransactionKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -234,7 +235,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
   }
   try {
     return await withIsolatedRepositorySourceLock(db, snapshot.companyId, snapshot.sourceIssueId!, () =>
-      withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+      withDedicatedDbConnection(db, connection => connection.transaction(async tx => withIdleTransactionKeepalive(tx, async () => {
         const acquired = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${snapshot.id}`}, 0)) as locked`);
         if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
         let [workspace] = await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, snapshot.id),
@@ -336,7 +337,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         });
         result.expired = true;
         return result;
-      })), true);
+      }))), true);
   } catch (error) {
     if (pending) await abandonGitRestorePoint(db, pending).catch(() => undefined);
     options.signal?.throwIfAborted();

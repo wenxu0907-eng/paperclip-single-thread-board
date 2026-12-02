@@ -1613,6 +1613,27 @@ export async function ensurePostgresDatabase(
   }
 }
 
+/**
+ * Rolls back sessions left idle inside a transaction, so one leaked transaction
+ * cannot hold row locks and freeze writers indefinitely (COM-555). Applies to
+ * new connections to the database; long-held lock transactions send keepalives.
+ */
+export const EMBEDDED_IDLE_IN_TRANSACTION_TIMEOUT = "5min";
+
+export async function ensurePostgresIdleTransactionTimeout(
+  url: string,
+  databaseName: string,
+  timeout: string = EMBEDDED_IDLE_IN_TRANSACTION_TIMEOUT,
+): Promise<void> {
+  if (!/^\d+(ms|s|min|h)$/.test(timeout)) throw new Error(`Unsafe timeout: ${timeout}`);
+  const sql = createUtilitySql(url);
+  try {
+    await sql.unsafe(`alter database ${quoteIdentifier(databaseName)} set idle_in_transaction_session_timeout = '${timeout}'`);
+  } finally {
+    await sql.end();
+  }
+}
+
 export async function resetPostgresDatabase(
   url: string,
   databaseName: string,
