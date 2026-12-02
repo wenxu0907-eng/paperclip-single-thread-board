@@ -23,3 +23,11 @@ export async function withWorkspaceLockKeepalive<T>(
     await keeper;
   }
 }
+
+/** Keeps a long-held lock transaction alive under the database's own idle-in-transaction timeout. */
+export async function withIdleTransactionKeepalive<T>(lock: Pick<Db, "execute">, work: () => Promise<T>): Promise<T> {
+  const [setting] = await lock.execute(
+    sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`,
+  );
+  return withWorkspaceLockKeepalive(lock, Number(setting?.idle_timeout_ms), work);
+}

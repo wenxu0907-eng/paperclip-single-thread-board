@@ -25,6 +25,8 @@ export {
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,
+  ensurePostgresIdleTransactionTimeout,
+  EMBEDDED_IDLE_IN_TRANSACTION_TIMEOUT,
   resetPostgresDatabase,
   inspectMigrations,
   applyPendingMigrations,
