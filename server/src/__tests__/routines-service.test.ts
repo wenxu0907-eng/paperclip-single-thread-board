@@ -2621,6 +2621,43 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(routineIssues).toHaveLength(0);
   });
 
+  // COM-555: dispatch locked the parent issue, then inserted the child issue on
+  // another connection. Its FK check waited on that lock while the dispatch
+  // waited on the insert, which froze the company until a backend was killed.
+  it.each([
+    ["the revision author, under a nested parent", "nested", false],
+    ["the revision author, under a top-level parent", "top", false],
+    ["a manual agent run", "nested", true],
+  ] as const)("creates an agent-authored child routine issue for %s without leaving a transaction open", async (_case, depth, agentRun) => {
+    const { companyId, agentId, svc } = await seedFixture();
+    const [grandparent] = await db.insert(issues).values({ companyId, title: "Standing tracker root", status: "todo" }).returning();
+    const [parent] = depth === "top" ? [grandparent] : await db.insert(issues).values({ companyId,
+      title: "Weekly founder report", status: "todo", parentId: grandparent.id }).returning();
+    const routine = await svc.create(companyId, createRoutineSchema.parse({
+      title: "Daily dashboard refresh", assigneeAgentId: agentId, parentIssueId: parent.id, status: "active",
+    }), { agentId });
+    const stuckSessions = () => db.execute(sql`select pid from pg_stat_activity
+      where datname = current_database() and pid <> pg_backend_pid()
+        and (state like 'idle in transaction%' or cardinality(pg_blocking_pids(pid)) > 0)`);
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      svc.runRoutine(routine.id, { source: "manual" }, agentRun ? { agentId } : undefined).then(run => ({ run })),
+      new Promise<{ stuck: true }>(resolve => { timer = setTimeout(() => resolve({ stuck: true }), 10_000); }),
+    ]).finally(() => clearTimeout(timer));
+    if ("stuck" in outcome) {
+      // Release the deadlock so later tests and cleanup can run.
+      for (const row of await stuckSessions()) await db.execute(sql`select pg_terminate_backend(${row.pid}::int)`);
+      throw new Error("Routine dispatch deadlocked on its own parent-issue lock");
+    }
+
+    expect(outcome.run.status).toBe("issue_created");
+    const [created] = await db.select().from(issues).where(eq(issues.id, outcome.run.linkedIssueId!));
+    expect(created.parentId ?? created.privacyParentIssueId).toBe(parent.id);
+    expect(created.originRunId).toBe(outcome.run.id);
+    expect(await stuckSessions()).toHaveLength(0);
+  }, 30_000);
+
   it("accepts standard second-precision webhook timestamps for HMAC triggers", async () => {
     const { routine, svc } = await seedFixture();
     const { trigger, secretMaterial } = await svc.createTrigger(
