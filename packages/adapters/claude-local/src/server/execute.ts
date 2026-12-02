@@ -1,5 +1,6 @@
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
+import { resolveClaudeAutoMemoryDirectory } from "@paperclipai/adapter-utils/claude-auto-memory";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
@@ -698,6 +699,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ? preparedExecutionTargetRuntime?.assetDirs.skills ??
         path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "skills")
       : promptBundle.addDir;
+    // Keep one auto-memory per agent across per-task workspaces. A host path
+    // means nothing inside a remote sandbox, and an operator's own --settings
+    // wins.
+    const autoMemoryDirectory =
+      executionTargetIsRemote || extraArgs.includes("--settings")
+        ? null
+        : resolveClaudeAutoMemoryDirectory(context.paperclipWorkspace);
+    if (autoMemoryDirectory) {
+      await fs.mkdir(autoMemoryDirectory, { recursive: true });
+      await onLog("stdout", `[paperclip] Claude auto-memory pinned to ${autoMemoryDirectory}.\n`);
+    }
     const effectiveInstructionsFilePath = promptBundle.instructionsFilePath
       ? executionTargetIsRemote
         ? path.posix.join(effectivePromptBundleAddDir, path.basename(promptBundle.instructionsFilePath))
@@ -907,6 +919,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         args.push("--mcp-config", effectiveMcpConfigPath, "--strict-mcp-config");
       }
       args.push("--add-dir", effectivePromptBundleAddDir);
+      if (autoMemoryDirectory) args.push("--settings", JSON.stringify({ autoMemoryDirectory }));
       if (extraArgs.length > 0) args.push(...extraArgs);
       return args;
     };

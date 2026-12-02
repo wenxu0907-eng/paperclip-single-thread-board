@@ -3081,6 +3081,51 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(overrideNote).toBeTruthy();
   });
 
+  it("pins claude auto-memory to the agent's memory dir for a per-task workspace", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    const memoryDir = path.join(root, "claude", "projects", "agent-home", "memory");
+    await fs.mkdir(cwd, { recursive: true });
+
+    const { meta } = await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd, claudeAgentMemoryDir: memoryDir } } },
+    );
+
+    const written = JSON.parse(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ) as { autoMemoryDirectory?: string };
+    expect(written.autoMemoryDirectory).toBe(memoryDir);
+    expect((await fs.stat(memoryDir)).isDirectory()).toBe(true);
+    const note = (meta[0]?.commandNotes as string[] | undefined)?.find((entry) =>
+      entry.includes(`auto-memory pinned to ${memoryDir}`),
+    );
+    expect(note).toBeTruthy();
+  });
+
+  it("removes a stale auto-memory pin when the server sets no memory dir", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      JSON.stringify({ autoMemoryDirectory: "/stale/memory", permissions: {} }, null, 2),
+      "utf8",
+    );
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd, claudeAgentMemoryDir: null } } },
+    );
+
+    const written = JSON.parse(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(written).not.toHaveProperty("autoMemoryDirectory");
+  });
+
   it("opts the claude agent into ACPX runtime verbose logs but leaves codex/custom agents quiet", async () => {
     const root = await makeTempRoot();
     const cwd = path.join(root, "worktree");
