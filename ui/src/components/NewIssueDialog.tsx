@@ -4,11 +4,12 @@ import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationCont
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
-import type { AgentEnvConfig, EnvBinding, IssueWorkMode } from "@paperclipai/shared";
+import type { AgentEnvConfig, EnvBinding, Issue, IssueWorkMode } from "@paperclipai/shared";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
+import { ApiError } from "../api/client";
 import { MissingUserSecretsBanner } from "../pages/secrets/MissingUserSecretsBanner";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { agentsApi } from "../api/agents";
@@ -296,6 +297,38 @@ export async function addStagedFilesToIssue(input: {
     }
   }
   return failures;
+}
+
+/**
+ * Creating an assigned task wakes its agent at once, before staged files are
+ * uploaded. Such creates are sent as backlog (which does not wake) and released
+ * to the requested status once the files land. Only statuses whose
+ * backlog -> status update wakes the assignee the same way a create does are held.
+ */
+const HELD_CREATE_RELEASE_STATUSES = new Set(["todo", "in_progress", "blocked"]);
+
+export function shouldHoldCreateForStagedFiles(data: Record<string, unknown>, stagedFiles: StagedIssueFile[]) {
+  return stagedFiles.length > 0 && typeof data.assigneeAgentId === "string" && Boolean(data.assigneeAgentId)
+    && typeof data.status === "string" && HELD_CREATE_RELEASE_STATUSES.has(data.status);
+}
+
+/**
+ * Release a held create to its requested status. A replayed create returns the
+ * task's current row, so a task that already left backlog (an earlier release,
+ * or someone moved it) is left alone. Upload failures never keep a task held.
+ */
+export async function releaseHeldCreate<T extends Issue>(issue: T, status: string): Promise<T> {
+  if (issue.status !== "backlog") return issue;
+  try {
+    // backlog -> todo can be compare-and-set on the version the create returned.
+    const guarded = status === "todo" && typeof issue.statusVersion === "number";
+    const updated = await issuesApi.update(issue.id, guarded ? { status, expectedStatusVersion: issue.statusVersion } : { status });
+    return { ...issue, status: updated?.status ?? status, statusVersion: updated?.statusVersion ?? issue.statusVersion };
+  } catch (error) {
+    // The task changed after create; whoever changed it owns its status now.
+    if (error instanceof ApiError && error.status === 409) return issue;
+    throw error;
+  }
 }
 
 import { Badge } from "@/components/ui/badge";
@@ -630,7 +663,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     }: { companyId: string; stagedFiles: StagedIssueFile[]; navigateOnCreate?: boolean } & Record<string, unknown>, { assertCurrentAccount }) => {
       const assertVerifiedOwner = () => { assertCurrentAccount(); assertCurrentOwner(); };
       assertVerifiedOwner();
-      const issue = await issuesApi.create(companyId, data);
+      const holdForFiles = shouldHoldCreateForStagedFiles(data, pendingStagedFiles);
+      let issue = await issuesApi.create(companyId, holdForFiles ? { ...data, status: "backlog" } : data);
       assertVerifiedOwner();
       const failures = await addStagedFilesToIssue({
         companyId,
@@ -639,6 +673,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         assertCurrentOwner: assertVerifiedOwner,
         idempotencyKey: typeof data.idempotencyKey === "string" ? data.idempotencyKey : undefined,
       });
+      assertVerifiedOwner();
+      if (holdForFiles) issue = await releaseHeldCreate(issue, data.status as string);
 
       assertVerifiedOwner();
       return { issue, companyId, failures, navigateOnCreate, requestKey: data.idempotencyKey };
