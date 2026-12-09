@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { and, desc, eq, isNull, ne, or } from "drizzle-orm";
+import { assets, heartbeatRuns as heartbeatRunsTable, issueAttachments } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
@@ -49,6 +51,45 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+const MAX_TASK_ATTACHMENTS = 20;
+
+/**
+ * Files attached to the task itself, typically at creation. Comment files reach
+ * the agent through the wake payload, and files this agent's own runs produced
+ * are its output, so both are excluded; files another agent attached when it
+ * handed the task off are kept. Returns the newest, listed oldest first.
+ */
+async function readIssueTaskAttachments(db: Db, companyId: string, issueId: string, agentId: string) {
+  const rows = await db
+    .select({
+      id: issueAttachments.id,
+      filename: assets.originalFilename,
+      contentType: assets.contentType,
+      byteSize: assets.byteSize,
+    })
+    .from(issueAttachments)
+    .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, companyId)))
+    .leftJoin(heartbeatRunsTable, eq(issueAttachments.originatingRunId, heartbeatRunsTable.id))
+    .where(and(
+      eq(issueAttachments.companyId, companyId),
+      eq(issueAttachments.issueId, issueId),
+      isNull(issueAttachments.issueCommentId),
+      or(isNull(issueAttachments.originatingRunId), ne(heartbeatRunsTable.agentId, agentId)),
+    ))
+    .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
+    .limit(MAX_TASK_ATTACHMENTS + 1);
+  return {
+    attachments: rows.slice(0, MAX_TASK_ATTACHMENTS).reverse().map((row) => ({
+      id: row.id,
+      filename: row.filename?.trim() || "attachment",
+      contentType: row.contentType,
+      byteSize: row.byteSize,
+      contentPath: `/api/attachments/${row.id}/content`,
+    })),
+    truncated: rows.length > MAX_TASK_ATTACHMENTS,
+  };
+}
+
 /** Rebuilds task prompt fields on the run's context; acquires no execution resources. */
 export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskContextInput) {
   const { run, agent } = input;
@@ -68,16 +109,18 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
   const wakeCommentId = deriveCommentId(context, null);
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
-  const [summary, ancestors, pinnedSkillTestRead, wakeComments] = await Promise.allSettled([
+  const [summary, ancestors, pinnedSkillTestRead, wakeComments, taskAttachmentRead] = await Promise.allSettled([
     issueRef && !isConversation(issueContext) ? getIssueContinuationSummaryDocument(db, issueRef.id) : Promise.resolve(null),
     issueRef ? issuesSvc.getAncestors(issueRef.id) : Promise.resolve([]),
     isSkillTest && issueRef ? getPinnedSkillTestContext(agent.companyId, issueRef.id) : Promise.resolve(null),
     readHeartbeatWakeComments(db, agent.companyId, readNonEmptyString(context.issueId), commentIds),
+    issueRef && !isConversation(issueContext) ? readIssueTaskAttachments(db, agent.companyId, issueRef.id, agent.id) : Promise.resolve(null),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
   if (pinnedSkillTestRead.status === "rejected") throw pinnedSkillTestRead.reason;
   if (wakeComments.status === "rejected") throw wakeComments.reason;
+  if (taskAttachmentRead.status === "rejected") throw taskAttachmentRead.reason;
   const wakeCommentRows = wakeComments.value;
   const selectedWakeComment = issueRef && wakeCommentId ? wakeCommentRows.find(comment => comment.id === wakeCommentId && comment.issueId === issueRef.id) ?? null : null;
   const wakeCommentContext = selectedWakeComment ? {
@@ -277,6 +320,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     wakeComment: safeWakeCommentContext,
     wakeComments: safeWakeComments,
     attachmentOmissions: paperclipWakePayload?.attachmentOmissions,
+    taskAttachments: taskAttachmentRead.value?.attachments,
+    taskAttachmentsTruncated: taskAttachmentRead.value?.truncated,
     externalChatProvider: paperclipWakePayload?.externalChatProvider,
     slackCommand: issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatSlackCommand

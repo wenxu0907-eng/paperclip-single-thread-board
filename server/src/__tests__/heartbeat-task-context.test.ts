@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, userWorkspacePreferences } from "@paperclipai/db";
+import { agents, assets, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueAttachments, issueComments, issues, userWorkspacePreferences } from "@paperclipai/db";
 import { FAST_RESPONSE_AGENT_GUIDANCE } from "@paperclipai/shared";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -176,6 +176,56 @@ describePostgres("heartbeat task context delivered to an adapter", () => {
     expect(context.paperclipWakeComment).toMatchObject({ id: commentId, body: "", presentation: null, metadata: null });
     expect(context.paperclipWake).toMatchObject({ comments: [{ id: commentId, body: "", presentation: null, metadata: null }] });
     expect(context.paperclipTaskMarkdown).not.toContain("deleted wake canary");
+  });
+
+  it("lists the newest task files, but not comment files or this agent's own output", async () => {
+    const f = await seed();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "running", issueId: f.issueId }).returning();
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: "context-user", body: "older comment with a file" });
+    const attach = async (filename: string, createdAt: Date, link: { issueCommentId?: string; originatingRunId?: string } = {}) => {
+      const [asset] = await db.insert(assets).values({ companyId: f.companyId, provider: "local_disk", objectKey: `${f.issueId}/${filename}`,
+        contentType: "application/pdf", byteSize: 1234, sha256: "a".repeat(64), originalFilename: filename, createdByUserId: "context-user" }).returning();
+      const [attachment] = await db.insert(issueAttachments).values({ companyId: f.companyId, issueId: f.issueId, assetId: asset!.id,
+        createdAt, ...link }).returning();
+      return attachment!.id;
+    };
+    const start = Date.now() - 60_000;
+    const creationIds: string[] = [];
+    for (let index = 0; index < 21; index++) creationIds.push(await attach(`creation-${index}.pdf`, new Date(start + index * 1000)));
+    await attach("comment-file.pdf", new Date(start), { issueCommentId: commentId });
+    await attach("agent-output.pdf", new Date(start), { originatingRunId: run!.id });
+    // A file another agent attached when it handed the task off is input, not output.
+    const delegatorId = randomUUID();
+    await db.insert(agents).values({ id: delegatorId, companyId: f.companyId, name: "Delegator", adapterType, status: "idle" });
+    const [delegatorRun] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: delegatorId,
+      status: "succeeded", issueId: f.issueId }).returning();
+    await attach("handoff-brief.pdf", new Date(start + 30_000), { originatingRunId: delegatorRun!.id });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [issueRef] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const context: Record<string, unknown> = { issueId: f.issueId };
+    await prepareHeartbeatTaskContext(db, {
+      run: run!, agent: agent!, task: { issueRef: issueRef!, issueContext: null, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {} },
+      services: { issuesSvc: { getAncestors: async () => [] }, getPinnedSkillTestContext: async () => null },
+    });
+    const full = String(context.paperclipTaskMarkdown);
+    expect(full.indexOf("Task attachments:")).toBeGreaterThan(full.indexOf("Issue description:"));
+    // The two oldest of 22 are dropped; the remaining 20 are listed oldest first.
+    expect(full).not.toContain('"filename":"creation-1.pdf"');
+    expect(full).toContain('"filename":"handoff-brief.pdf"');
+    expect(full.indexOf('"filename":"creation-2.pdf"')).toBeLessThan(full.indexOf('"filename":"creation-20.pdf"'));
+    expect(full).toContain(`"contentPath":"/api/attachments/${creationIds[20]}/content"`);
+    expect(full).toContain(`GET /api/issues/${f.issueId}/attachments for the rest`);
+    expect(full).not.toContain("comment-file.pdf");
+    expect(full).not.toContain("agent-output.pdf");
+    expect(full).toContain("Attachment directive:");
+    expect(String(context.paperclipTaskMarkdownAssignment)).toContain('"filename":"creation-20.pdf"');
+    // Compact variants omit the brief, and the attachments that belong to it.
+    expect(String(context.paperclipTaskMarkdownCompact)).not.toContain("Task attachments:");
+    expect(String(context.paperclipTaskMarkdownAssignmentCompact)).not.toContain("Task attachments:");
   });
 
   it.each([false, true])("uses admitted skill-test scope when recovery is %s", async (recovering) => {

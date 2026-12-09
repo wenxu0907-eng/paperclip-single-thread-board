@@ -13,7 +13,8 @@ import { startPersistedQueryCache } from "../lib/persisted-query-cache";
 import { trackRecentAssignee, trackRecentAssigneeUser } from "../lib/recent-assignees";
 import { getLastProjectId, trackRecentProject } from "../lib/recent-projects";
 import { rememberComposerEffort } from "../lib/recent-composer-effort";
-import { addStagedFilesToIssue, NewIssueDialog } from "./NewIssueDialog";
+import { addStagedFilesToIssue, NewIssueDialog, releaseHeldCreate, shouldHoldCreateForStagedFiles } from "./NewIssueDialog";
+import { ApiError } from "../api/client";
 
 const primaryState = vi.hoisted(() => ({ primaryAgentId: null as string | null, loading: false }));
 const storedFiles = vi.hoisted(() => new Map<string, import("../lib/staged-issue-files").StagedIssueFile[]>());
@@ -71,6 +72,7 @@ const mockIssuesApi = vi.hoisted(() => ({
   create: vi.fn(),
   upsertDocument: vi.fn(),
   uploadAttachment: vi.fn(),
+  update: vi.fn(),
 }));
 
 const mockExecutionWorkspacesApi = vi.hoisted(() => ({
@@ -394,6 +396,7 @@ describe("NewIssueDialog", () => {
     mockIssuesApi.list.mockReset().mockResolvedValue([]);
     mockIssuesApi.upsertDocument.mockReset();
     mockIssuesApi.uploadAttachment.mockReset();
+    mockIssuesApi.update.mockReset().mockImplementation(async (id: string, data: Record<string, unknown>) => ({ id, ...data }));
     mockIssuesApi.get.mockResolvedValue({ id: "issue-1", visibility: "open" });
     mockExecutionWorkspacesApi.list.mockReset();
     mockExecutionWorkspacesApi.listSummaries.mockReset();
@@ -1949,6 +1952,61 @@ describe("NewIssueDialog", () => {
     } finally { act(() => second.root.unmount()); second.queryClient.clear(); }
   });
 
+  describe("holding an assigned create until its files land", () => {
+    async function createWithFiles(defaults: Record<string, unknown>, files: File[]) {
+      mockAgentsApi.list.mockResolvedValue(defaultAgents);
+      dialogState.newIssueDefaults = { title: "Review the attached spec", ...defaults };
+      const { root, queryClient } = renderDialog(container);
+      try {
+        await flush();
+        await waitForAssertion(() => expect(container.querySelector<HTMLButtonElement>('[aria-label="Create task"]')!.disabled).toBe(false));
+        if (files.length) {
+          const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+          Object.defineProperty(input, "files", { configurable: true, value: files });
+          await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+          await flush();
+        }
+        await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Create task"]')!.click(); });
+        await waitForAssertion(() => expect(toastState.pushToast).toHaveBeenCalled());
+      } finally { act(() => root.unmount()); queryClient.clear(); }
+    }
+
+    it("creates as backlog, uploads, then releases to the requested status", async () => {
+      mockIssuesApi.create.mockResolvedValue({ id: "held-task", identifier: "PAP-9", companyId: "company-1", status: "backlog", statusVersion: 4 });
+      mockIssuesApi.uploadAttachment.mockResolvedValue({});
+      const file = new File(["spec"], "spec.pdf", { type: "application/pdf" });
+      await createWithFiles({ assigneeAgentId: "worker" }, [file]);
+      expect(mockIssuesApi.create.mock.calls[0][1]).toMatchObject({ assigneeAgentId: "worker", status: "backlog" });
+      expect(mockIssuesApi.uploadAttachment).toHaveBeenCalledWith("company-1", "held-task", file);
+      expect(mockIssuesApi.update).toHaveBeenCalledExactlyOnceWith("held-task", { status: "todo", expectedStatusVersion: 4 });
+      const [created] = mockIssuesApi.create.mock.invocationCallOrder;
+      const [uploaded] = mockIssuesApi.uploadAttachment.mock.invocationCallOrder;
+      const [released] = mockIssuesApi.update.mock.invocationCallOrder;
+      expect(created).toBeLessThan(uploaded!);
+      expect(uploaded).toBeLessThan(released!);
+    });
+
+    it("still releases the task when an upload fails", async () => {
+      mockIssuesApi.create.mockResolvedValue({ id: "held-task", identifier: "PAP-9", companyId: "company-1", status: "backlog", statusVersion: 1 });
+      mockIssuesApi.uploadAttachment.mockRejectedValue(new Error("Upload interrupted"));
+      await createWithFiles({ assigneeAgentId: "worker", status: "in_progress" }, [new File(["spec"], "spec.pdf")]);
+      expect(mockIssuesApi.create.mock.calls[0][1].status).toBe("backlog");
+      expect(mockIssuesApi.update).toHaveBeenCalledExactlyOnceWith("held-task", { status: "in_progress" });
+      expect(toastState.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Created PAP-9 with upload warnings" }));
+    });
+
+    it.each([
+      ["no files", { assigneeAgentId: "worker" }, false, "todo"],
+      ["a backlog request", { assigneeAgentId: "worker", status: "backlog" }, true, "backlog"],
+      ["no agent assignee", { assigneeUserId: "user-1" }, true, "todo"],
+    ] as const)("creates directly with %s", async (_label, defaults, withFile, status) => {
+      mockIssuesApi.uploadAttachment.mockResolvedValue({});
+      await createWithFiles(defaults, withFile ? [new File(["spec"], "spec.pdf")] : []);
+      expect(mockIssuesApi.create.mock.calls[0][1].status).toBe(status);
+      expect(mockIssuesApi.update).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(["create", "upload"] as const)("stops old staged work after an account change during %s", async (during) => {
     dialogState.newIssueDefaults = { title: "Account A in-flight task" };
     let finish!: (value: unknown) => void;
@@ -2962,5 +3020,37 @@ describe("addStagedFilesToIssue", () => {
       "notes.txt",
       "notes.txt",
     ]);
+  });
+});
+
+describe("releaseHeldCreate", () => {
+  beforeEach(() => mockIssuesApi.update.mockReset());
+
+  it("holds only assigned creates with files and a status that wakes on release", () => {
+    const files = [{ id: "staged", kind: "attachment" as const, file: new File(["a"], "a.pdf") }];
+    expect(shouldHoldCreateForStagedFiles({ assigneeAgentId: "worker", status: "todo" }, files)).toBe(true);
+    expect(shouldHoldCreateForStagedFiles({ assigneeAgentId: "worker", status: "todo" }, [])).toBe(false);
+    for (const status of ["backlog", "done", "cancelled", "in_review"]) {
+      expect(shouldHoldCreateForStagedFiles({ assigneeAgentId: "worker", status }, files)).toBe(false);
+    }
+    expect(shouldHoldCreateForStagedFiles({ assigneeUserId: "user-1", status: "todo" }, files)).toBe(false);
+  });
+
+  it("leaves a replayed task that already left backlog alone", async () => {
+    const issue = { id: "task-1", status: "todo", statusVersion: 2 } as never;
+    await expect(releaseHeldCreate(issue, "todo")).resolves.toBe(issue);
+    expect(mockIssuesApi.update).not.toHaveBeenCalled();
+  });
+
+  it("yields to a concurrent status or assignment change", async () => {
+    mockIssuesApi.update.mockRejectedValueOnce(new ApiError("The task status or assignment changed.", 409, { error: "issue_status_version_changed" }));
+    const issue = { id: "task-1", status: "backlog", statusVersion: 2 } as never;
+    await expect(releaseHeldCreate(issue, "todo")).resolves.toBe(issue);
+    expect(mockIssuesApi.update).toHaveBeenCalledExactlyOnceWith("task-1", { status: "todo", expectedStatusVersion: 2 });
+  });
+
+  it("surfaces other release failures so the queued create retries", async () => {
+    mockIssuesApi.update.mockRejectedValueOnce(new ApiError("Unavailable", 503, { error: "tenant_app_unavailable" }));
+    await expect(releaseHeldCreate({ id: "task-1", status: "backlog" } as never, "todo")).rejects.toMatchObject({ status: 503 });
   });
 });

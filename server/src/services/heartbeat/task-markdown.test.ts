@@ -227,4 +227,57 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).not.toContain("Implement the accepted plan");
     expect(markdown).not.toContain("old-approved-revision");
   });
+
+  describe("task attachments", () => {
+    const taskAttachments = [{
+      id: "spec-attachment",
+      filename: "spec.pdf",
+      contentType: "application/pdf",
+      byteSize: 2048,
+      contentPath: "/api/attachments/spec-attachment/content",
+    }];
+    const input = { issue: { ...issue, description: "Follow the attached spec." }, taskAttachments };
+
+    it("lists files attached at creation after the description and asks the agent to inspect them", () => {
+      for (const variant of [input, { ...input, includeWakeComments: false }]) {
+        const markdown = buildPaperclipTaskMarkdown(variant)!;
+        const descriptionAt = markdown.indexOf("Issue description:");
+        const attachmentsAt = markdown.indexOf("Task attachments:");
+        expect(descriptionAt).toBeGreaterThan(-1);
+        expect(attachmentsAt).toBeGreaterThan(descriptionAt);
+        expect(markdown).toContain(`- ${JSON.stringify(taskAttachments[0])}`);
+        expect(markdown).toContain("Attachment directive:");
+        expect(markdown).toContain("Download and inspect every attached file that is relevant");
+        expect(markdown).not.toContain("Attachments on wake comment");
+      }
+    });
+
+    it("leaves task attachments to the assignment the resumed session already received", () => {
+      for (const includeWakeComments of [true, false]) {
+        const markdown = buildPaperclipTaskMarkdown({ ...input, includeDescription: false, includeWakeComments })!;
+        expect(markdown).not.toContain("Task attachments:");
+        expect(markdown).not.toContain("spec-attachment");
+        expect(markdown).not.toContain("Attachment directive:");
+      }
+    });
+
+    it("omits API content paths for native runners and points them at the attachment tools", () => {
+      const markdown = buildPaperclipTaskMarkdown({ ...input, nativeRunner: true, taskAttachmentsTruncated: true })!;
+      expect(markdown).toContain('"id":"spec-attachment"');
+      expect(markdown).not.toContain("/api/attachments/");
+      expect(markdown).toContain("only the 1 newest task attachments are listed; use list_task_attachments");
+      expect(markdown).toContain("read_task_attachment");
+    });
+
+    it("tells API agents where to list older attachments when the list is capped", () => {
+      const markdown = buildPaperclipTaskMarkdown({ ...input, taskAttachmentsTruncated: true })!;
+      expect(markdown).toContain("only the 1 newest task attachments are listed; GET /api/issues/task-1/attachments for the rest");
+    });
+
+    it("does not list task attachments in a standing chat", () => {
+      const markdown = buildPaperclipTaskMarkdown({ ...input, issue: { ...input.issue, conversationAgentId: "agent-1" } })!;
+      expect(markdown).not.toContain("Task attachments:");
+      expect(markdown).not.toContain("Attachment directive:");
+    });
+  });
 });

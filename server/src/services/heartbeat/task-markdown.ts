@@ -42,6 +42,16 @@ export function buildPaperclipTaskMarkdown(input: {
     commentId: string;
     notice: string;
   }> | null;
+  // Files attached to the task itself (not to a comment), e.g. at creation.
+  // Rendered with the description, so compact resume variants omit them too.
+  taskAttachments?: Array<{
+    id: string;
+    filename: string;
+    contentType: string;
+    byteSize: number;
+    contentPath: string;
+  }> | null;
+  taskAttachmentsTruncated?: boolean;
   interaction?: {
     kind?: string | null;
     status?: string | null;
@@ -139,6 +149,10 @@ export function buildPaperclipTaskMarkdown(input: {
     (count, comment) => count + (comment.attachments?.length ?? 0),
     0,
   );
+  const taskAttachments =
+    issue && input.includeDescription !== false && !issue.conversationAgentId
+      ? input.taskAttachments ?? []
+      : [];
   if (input.externalChatProvider && issue) {
     const taskUrl = publicChatTaskUrl(issue.id);
     lines.push(
@@ -181,6 +195,16 @@ export function buildPaperclipTaskMarkdown(input: {
       "If a requested GitHub attachment could not be imported, explain that the user can attach the file directly to this Paperclip task or paste the needed text. Never borrow browser cookies or forward credentials to an attachment URL, and never substitute an older file for the unavailable input.",
     );
   }
+  const attachmentDescriptor = (
+    attachment: NonNullable<(typeof effectiveWakeComments)[number]["attachments"]>[number],
+  ) =>
+    `- ${JSON.stringify({
+      id: attachment.id,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      byteSize: attachment.byteSize,
+      contentPath: input.nativeRunner ? undefined : attachment.contentPath,
+    })}`;
   const appendWakeAttachments = (
     comment: (typeof effectiveWakeComments)[number],
   ) => {
@@ -188,18 +212,8 @@ export function buildPaperclipTaskMarkdown(input: {
     lines.push(
       "",
       `Attachments on wake comment ${quoteTaskScalar(comment.id)}:`,
+      ...comment.attachments.map(attachmentDescriptor),
     );
-    for (const attachment of comment.attachments) {
-      lines.push(
-        `- ${JSON.stringify({
-          id: attachment.id,
-          filename: attachment.filename,
-          contentType: attachment.contentType,
-          byteSize: attachment.byteSize,
-          contentPath: input.nativeRunner ? undefined : attachment.contentPath,
-        })}`,
-      );
-    }
   };
   if (issue) {
     lines.push("", "Task question guidance:", TASK_QUESTION_GUIDANCE);
@@ -317,6 +331,16 @@ export function buildPaperclipTaskMarkdown(input: {
     if (description) {
       lines.push("", "Issue description:", fenceTaskText(description));
     }
+    if (taskAttachments.length > 0) {
+      lines.push("", "Task attachments:", ...taskAttachments.map(attachmentDescriptor));
+      if (input.taskAttachmentsTruncated) {
+        lines.push(
+          input.nativeRunner
+            ? `- [only the ${taskAttachments.length} newest task attachments are listed; use list_task_attachments, if available, for the rest]`
+            : `- [only the ${taskAttachments.length} newest task attachments are listed; GET /api/issues/${issue.id}/attachments for the rest]`,
+        );
+      }
+    }
     if (!issue.conversationAgentId && input.taskPlan?.body.trim()) {
       lines.push(
         "",
@@ -382,7 +406,7 @@ export function buildPaperclipTaskMarkdown(input: {
       ),
     );
   }
-  if (wakeAttachmentCount > 0) {
+  if (wakeAttachmentCount > 0 || taskAttachments.length > 0) {
     lines.push(
       "",
       "Attachment directive:",
