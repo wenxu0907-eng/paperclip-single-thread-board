@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, isNull } from "drizzle-orm";
-import { assets, issueAttachments } from "@paperclipai/db";
+import { and, desc, eq, isNull, ne, or } from "drizzle-orm";
+import { assets, heartbeatRuns as heartbeatRunsTable, issueAttachments } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
@@ -54,11 +54,12 @@ function readNonEmptyString(value: unknown): string | null {
 const MAX_TASK_ATTACHMENTS = 20;
 
 /**
- * Files a person attached to the task itself, typically at creation. Comment
- * files reach the agent through the wake payload, and run-originated files are
- * agent output, so both are excluded. Returns the newest, listed oldest first.
+ * Files attached to the task itself, typically at creation. Comment files reach
+ * the agent through the wake payload, and files this agent's own runs produced
+ * are its output, so both are excluded; files another agent attached when it
+ * handed the task off are kept. Returns the newest, listed oldest first.
  */
-async function readIssueTaskAttachments(db: Db, companyId: string, issueId: string) {
+async function readIssueTaskAttachments(db: Db, companyId: string, issueId: string, agentId: string) {
   const rows = await db
     .select({
       id: issueAttachments.id,
@@ -68,11 +69,12 @@ async function readIssueTaskAttachments(db: Db, companyId: string, issueId: stri
     })
     .from(issueAttachments)
     .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, companyId)))
+    .leftJoin(heartbeatRunsTable, eq(issueAttachments.originatingRunId, heartbeatRunsTable.id))
     .where(and(
       eq(issueAttachments.companyId, companyId),
       eq(issueAttachments.issueId, issueId),
       isNull(issueAttachments.issueCommentId),
-      isNull(issueAttachments.originatingRunId),
+      or(isNull(issueAttachments.originatingRunId), ne(heartbeatRunsTable.agentId, agentId)),
     ))
     .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
     .limit(MAX_TASK_ATTACHMENTS + 1);
@@ -112,7 +114,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     issueRef ? issuesSvc.getAncestors(issueRef.id) : Promise.resolve([]),
     isSkillTest && issueRef ? getPinnedSkillTestContext(agent.companyId, issueRef.id) : Promise.resolve(null),
     readHeartbeatWakeComments(db, agent.companyId, readNonEmptyString(context.issueId), commentIds),
-    issueRef && !isConversation(issueContext) ? readIssueTaskAttachments(db, agent.companyId, issueRef.id) : Promise.resolve(null),
+    issueRef && !isConversation(issueContext) ? readIssueTaskAttachments(db, agent.companyId, issueRef.id, agent.id) : Promise.resolve(null),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;

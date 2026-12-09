@@ -178,7 +178,7 @@ describePostgres("heartbeat task context delivered to an adapter", () => {
     expect(context.paperclipTaskMarkdown).not.toContain("deleted wake canary");
   });
 
-  it("lists the newest files a person attached to the task, but not comment files or agent output", async () => {
+  it("lists the newest task files, but not comment files or this agent's own output", async () => {
     const f = await seed();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
       status: "running", issueId: f.issueId }).returning();
@@ -197,6 +197,12 @@ describePostgres("heartbeat task context delivered to an adapter", () => {
     for (let index = 0; index < 21; index++) creationIds.push(await attach(`creation-${index}.pdf`, new Date(start + index * 1000)));
     await attach("comment-file.pdf", new Date(start), { issueCommentId: commentId });
     await attach("agent-output.pdf", new Date(start), { originatingRunId: run!.id });
+    // A file another agent attached when it handed the task off is input, not output.
+    const delegatorId = randomUUID();
+    await db.insert(agents).values({ id: delegatorId, companyId: f.companyId, name: "Delegator", adapterType, status: "idle" });
+    const [delegatorRun] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: delegatorId,
+      status: "succeeded", issueId: f.issueId }).returning();
+    await attach("handoff-brief.pdf", new Date(start + 30_000), { originatingRunId: delegatorRun!.id });
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [issueRef] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const context: Record<string, unknown> = { issueId: f.issueId };
@@ -207,9 +213,10 @@ describePostgres("heartbeat task context delivered to an adapter", () => {
     });
     const full = String(context.paperclipTaskMarkdown);
     expect(full.indexOf("Task attachments:")).toBeGreaterThan(full.indexOf("Issue description:"));
-    // The oldest of 21 is dropped; the remaining 20 are listed oldest first.
-    expect(full).not.toContain('"filename":"creation-0.pdf"');
-    expect(full.indexOf('"filename":"creation-1.pdf"')).toBeLessThan(full.indexOf('"filename":"creation-20.pdf"'));
+    // The two oldest of 22 are dropped; the remaining 20 are listed oldest first.
+    expect(full).not.toContain('"filename":"creation-1.pdf"');
+    expect(full).toContain('"filename":"handoff-brief.pdf"');
+    expect(full.indexOf('"filename":"creation-2.pdf"')).toBeLessThan(full.indexOf('"filename":"creation-20.pdf"'));
     expect(full).toContain(`"contentPath":"/api/attachments/${creationIds[20]}/content"`);
     expect(full).toContain(`GET /api/issues/${f.issueId}/attachments for the rest`);
     expect(full).not.toContain("comment-file.pdf");
