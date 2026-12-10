@@ -9,7 +9,9 @@
  *   success can come from another service, so only server health and the
  *   live-updates WebSocket confirm recovery.
  * - The live-updates WebSocket opening (reachable) or closing (suspicious).
- * - `navigator.onLine` and the window `online`/`offline` events.
+ * - `navigator.onLine` and the window `online`/`offline` events. These are
+ *   only a hint: Chrome can report offline while the server (often on this
+ *   same machine) answers, so "offline" is a suspicion the probe can clear.
  *
  * A suspicion is confirmed by probing `/api/health` before the state changes,
  * so one busy route returning 503 cannot pause the whole app. While the state
@@ -154,7 +156,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
 
   const scheduleProbe = (retryAfterMs: number | null) => {
     clearProbeTimer();
-    if (disposed || !browserOnline) return;
+    if (disposed) return;
     const backoff = PROBE_BACKOFF_MS[Math.min(probeAttempt, PROBE_BACKOFF_MS.length - 1)];
     const delay = retryAfterMs === null ? backoff : Math.min(Math.max(backoff, retryAfterMs), MAX_PROBE_DELAY_MS);
     probeAttempt += 1;
@@ -165,7 +167,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
   };
 
   const runProbe = () => {
-    if (disposed || probing || !browserOnline) return;
+    if (disposed || probing) return;
     probing = true;
     const recoveriesAtStart = recoveries;
     const startingReportsAtStart = startingReports;
@@ -173,7 +175,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
       .catch((): ProbeResult => ({ reachable: false, retryAfterMs: null }))
       .then((result) => {
         probing = false;
-        if (disposed || !browserOnline) return;
+        if (disposed) return;
         const stale = result.reachable
           ? startingReports !== startingReportsAtStart
           : recoveries !== recoveriesAtStart;
@@ -199,7 +201,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
   };
 
   const suspect = () => {
-    if (disposed || !browserOnline) return;
+    if (disposed) return;
     if (snapshot.status !== "online") return; // The probe loop is already running.
     suspectedSince ??= now();
     if (probing) return;
@@ -211,7 +213,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
   };
 
   const reportSuccess = () => {
-    if (!browserOnline || serverStarting) return;
+    if (serverStarting) return;
     recover();
   };
 
@@ -219,7 +221,6 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
     if (disposed || serverStarting) return;
     serverStarting = true;
     startingReports += 1;
-    if (!browserOnline) return;
     enterReconnecting(now());
     if (probeTimer === null && !probing) scheduleProbe(null);
   };
@@ -227,14 +228,10 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
   const setBrowserOnline = (online: boolean) => {
     if (online === browserOnline) return;
     browserOnline = online;
-    if (!online) {
-      clearProbeTimer();
-      suspectedSince = null;
-      update({ status: "offline", troubleSince: snapshot.troubleSince ?? now() });
-      return;
-    }
-    // The browser has a network again; confirm the server before trusting it.
-    update({ status: "reconnecting" });
+    suspectedSince = null;
+    // Either way, ask the server: it answering is what counts.
+    if (!online) update({ status: "offline", troubleSince: snapshot.troubleSince ?? now() });
+    else update({ status: "reconnecting" });
     probeAttempt = 0;
     clearProbeTimer();
     runProbe();
@@ -283,6 +280,7 @@ export function createConnectivityStore(options: ConnectivityStoreOptions = {}):
       window.addEventListener("online", handleOnline);
       window.addEventListener("offline", handleOffline);
       setBrowserOnline(readBrowserOnline());
+      if (snapshot.status !== "online" && probeTimer === null && !probing) runProbe();
       return () => {
         window.removeEventListener("online", handleOnline);
         window.removeEventListener("offline", handleOffline);

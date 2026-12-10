@@ -170,19 +170,39 @@ describe("connectivity store", () => {
     expect(store.getSnapshot().status).toBe("online");
   });
 
-  it("goes offline with the browser and confirms the server when the network returns", async () => {
+  it("shows offline with the browser but keeps asking the server, and recovers when it answers", async () => {
     store.setBrowserOnline(false);
     expect(store.getSnapshot().status).toBe("offline");
-    store.reportError(outage);
-    store.reportSuccess();
-    expect(store.getSnapshot().status).toBe("offline");
-    expect(probe).not.toHaveBeenCalled();
-
-    probe.mockResolvedValue(up);
-    store.setBrowserOnline(true);
-    expect(store.getSnapshot().status).toBe("reconnecting");
+    expect(probe).toHaveBeenCalledTimes(1);
     await flush();
+    expect(store.getSnapshot().status).toBe("offline");
+
+    // Chrome can say offline while a server on this machine answers.
+    probe.mockResolvedValue(up);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(store.getSnapshot().status).toBe("online");
+  });
+
+  it("treats a real server answer as online even while the browser says offline", async () => {
+    store.setBrowserOnline(false);
+    store.reportSuccess();
+    expect(store.getSnapshot().status).toBe("online");
+  });
+
+  it("probes on start when the browser already says offline", async () => {
+    store.dispose();
+    probe = vi.fn<() => Promise<ProbeResult>>().mockResolvedValue(up);
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("navigator", { onLine: false });
+    try {
+      store = createConnectivityStore({ probe });
+      expect(store.getSnapshot().status).toBe("offline");
+      store.start();
+      await flush();
+      expect(store.getSnapshot().status).toBe("online");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps a starting server reconnecting until health reports ok", async () => {
