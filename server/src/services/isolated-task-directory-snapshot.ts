@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -43,6 +44,21 @@ export class TaskDirectoryRestoreFailure extends Error {
 
 const bySortKey = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
+/** Build output and caches that a repository ignores are regenerated from its
+ * sources, so like node_modules they stay out of the snapshot. Only these names
+ * are considered, and only when git reports them ignored: a tracked directory,
+ * or an ignored file such as `.env`, is always saved. */
+const REGENERABLE_DIRECTORIES = new Set(["node_modules", "dist", "build", "out", ".next", ".nuxt", ".svelte-kit", ".turbo",
+  ".parcel-cache", ".vite", ".cache", "coverage", "target", "__pycache__", ".pytest_cache"]);
+
+async function gitIgnoresDirectory(repository: string, absolute: string) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  return new Promise<boolean>(resolve => {
+    execFile("git", ["-c", "core.fsmonitor=false", "-C", repository, "check-ignore", "-q", "--", `${path.relative(repository, absolute)}/`],
+      { env, timeout: 30_000 }, error => resolve(error === null));
+  });
+}
+
 type WalkOptions = {
   limits: TaskDirectorySnapshotLimits;
   signal?: AbortSignal;
@@ -57,12 +73,13 @@ async function walk(root: string, options: WalkOptions) {
   let files = 0;
   let total = 0;
   let newestMtimeMs = rootStat.mtimeMs;
-  const visit = async (relativeDir: string) => {
+  const visit = async (relativeDir: string, outerRepository: string | null) => {
     options.signal?.throwIfAborted();
     const absoluteDir = relativeDir ? path.join(root, relativeDir) : root;
     const names = (await fs.readdir(absoluteDir)).sort(bySortKey);
     const hasPackageManifest = names.includes("package.json")
       && (await fs.lstat(path.join(absoluteDir, "package.json"))).isFile();
+    const repository = names.includes(".git") ? absoluteDir : outerRepository;
     for (const name of names) {
       options.signal?.throwIfAborted();
       const relative = relativeDir ? `${relativeDir}/${name}` : name;
@@ -74,12 +91,13 @@ async function walk(root: string, options: WalkOptions) {
         continue;
       }
       if (stat.isDirectory()) {
-        if (name === "node_modules" && hasPackageManifest) {
+        if ((name === "node_modules" && hasPackageManifest)
+          || (repository && REGENERABLE_DIRECTORIES.has(name) && await gitIgnoresDirectory(repository, absolute))) {
           excluded.push(relative);
           continue;
         }
         entries.push({ path: relative, type: "directory", mode: stat.mode & 0o777 });
-        await visit(relative);
+        await visit(relative, repository);
         continue;
       }
       if (!stat.isFile()) throw new TaskDirectorySnapshotSkip("unsupported_filesystem_entry");
@@ -92,7 +110,7 @@ async function walk(root: string, options: WalkOptions) {
         sha256: await options.readFile(absolute, relative, stat.size) });
     }
   };
-  await visit("");
+  await visit("", null);
   return { entries, excluded, newestMtimeMs };
 }
 

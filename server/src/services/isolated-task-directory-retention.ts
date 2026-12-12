@@ -185,8 +185,17 @@ async function directoryState(target: string) {
     throw error;
   });
   if (!stat) return "missing" as const;
-  if (stat.isSymbolicLink() || !stat.isDirectory() || await fs.realpath(target) !== target) throw new Error("unsafe_task_directory");
+  if (stat.isSymbolicLink()) throw new Error(await isRelocatedTaskDirectory(target) ? "relocated_task_directory" : "unsafe_task_directory");
+  if (!stat.isDirectory() || await fs.realpath(target) !== target) throw new Error("unsafe_task_directory");
   return "present" as const;
+}
+
+/** A task directory moved elsewhere and replaced by a link to its new place.
+ * Retention never follows the link: removing either side alone would leave the
+ * other dangling, so the folder is reported and left for the operator. */
+async function isRelocatedTaskDirectory(target: string) {
+  const resolved = await fs.stat(target).catch(() => null);
+  return Boolean(resolved?.isDirectory());
 }
 
 async function exists(target: string) {
@@ -229,10 +238,11 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
   const existing = readTaskDirectoryRetention(snapshot);
   if (existing?.removed) return { ...result, skipReason: "already_removed" };
   if (!existing && options.now.getTime() < options.notBefore.getTime()) return { ...result, skipReason: "not_due" };
-  if (!existing && !options.dryRun) {
-    if (!options.restorePoint) return { ...result, skipReason: "restore_points_disabled" };
-    if (!options.restorePoint.keyDurable) return { ...result, skipReason: "restore_point_key_not_durable" };
-  }
+  // A dry run reports this too, after measuring the candidate, so it never
+  // promises a removal that the live sweep would refuse.
+  const restorePointBlocked = existing ? null : !options.restorePoint ? "restore_points_disabled"
+    : !options.restorePoint.keyDurable ? "restore_point_key_not_durable" : null;
+  if (restorePointBlocked && !options.dryRun) return { ...result, skipReason: restorePointBlocked };
   try {
     return await withIsolatedRepositorySourceLock(db, snapshot.companyId, snapshot.sourceIssueId!, () =>
       withDedicatedDbConnection(db, connection => connection.transaction(async tx => withIdleTransactionKeepalive(tx, async () => {
@@ -253,7 +263,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
           result.candidateBytes = await allocatedBytes(cwd, () => { options.signal?.throwIfAborted(); return true; });
           const captured = await captureTaskDirectorySnapshot(cwd, { limits: options.restorePoint?.limits, signal: options.signal });
           result.candidate = true;
-          if (options.dryRun) return result;
+          if (options.dryRun) return { ...result, skipReason: restorePointBlocked };
           const generation = Number(workspace.metadata?.lifecycleGeneration ?? 0) + 1;
           const stored = await storeTaskDirectoryRestorePoint(db, options.restorePoint!.storage, workspace, generation, captured, options.signal);
           pending = stored.ledgerId;
@@ -495,7 +505,8 @@ async function inspectTaskDirectoryFolder(db: Db, companyId: string, name: strin
       throw error;
     });
     if (!stat) return null;
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("unsafe_task_directory");
+    const relocated = stat.isSymbolicLink() && await isRelocatedTaskDirectory(folder);
+    if (!relocated && (stat.isSymbolicLink() || !stat.isDirectory())) throw new Error("unsafe_task_directory");
     const rows = await folderRows(db, folder);
     if (rows.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) return null;
     if (rows.some(row => hasPendingTaskDirectoryRetention(row))) throw new Error("retention_pending");
@@ -515,7 +526,8 @@ async function inspectTaskDirectoryFolder(db: Db, companyId: string, name: strin
       result.reclaimedBytes = expiration.reclaimedBytes;
       result.reason = expiration.skipReason;
       if (expiration.failure) result.failure = expiration.failure;
-      result.outcome = expiration.expired ? "preserved_and_removed" : options.dryRun && expiration.candidate ? "dry_run" : "skipped";
+      result.outcome = expiration.expired ? "preserved_and_removed"
+        : options.dryRun && expiration.candidate && !expiration.skipReason ? "dry_run" : "skipped";
       if (isRetryableTaskDirectorySkip(expiration.skipReason)) retry(nowMs + TASK_DIRECTORY_RETRY_MS);
       return result;
     }
@@ -523,6 +535,7 @@ async function inspectTaskDirectoryFolder(db: Db, companyId: string, name: strin
       retry(tree.closedAt!.getTime() + options.orphanGraceMs);
       throw new Error("grace_pending");
     }
+    if (relocated) throw new Error("relocated_task_directory");
     const newest = await newestTaskDirectoryMtime(folder, options.signal);
     if (newest + options.orphanGraceMs > nowMs) {
       retry(newest + options.orphanGraceMs);

@@ -239,11 +239,66 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
 
   it("reports candidates in dry run without changing anything", async () => {
     const f = await fixture();
-    const result = await f.service({ taskDirectoryRetention: { ...settings, dryRun: true }, gitRestorePoints: undefined }).sweepTerminalWorkspaces();
+    const result = await f.service({ taskDirectoryRetention: { ...settings, dryRun: true } }).sweepTerminalWorkspaces();
     expect(result).toMatchObject({ eligible: 1, archived: 0 });
     expect(await exists(f.cwd)).toBe(true);
     expect((await f.row()).status).toBe("active");
     expect(await f.ledger()).toEqual([]);
+  });
+
+  it("reports in dry run that a live sweep would refuse without durable restore points", async () => {
+    const f = await fixture();
+    const result = await f.service({ taskDirectoryRetention: { ...settings, dryRun: true }, gitRestorePoints: undefined }).sweepTerminalWorkspaces();
+    expect(result).toMatchObject({ eligible: 0, archived: 0 });
+    const disabled = await f.expire({ dryRun: true, restorePoint: undefined });
+    expect(disabled).toMatchObject({ candidate: true, expired: false, skipReason: "restore_points_disabled" });
+    expect(disabled.candidateBytes).toBeGreaterThan(0);
+    expect(await f.expire({ dryRun: true, restorePoint: { storage: getStorageService(), keyDurable: false } }))
+      .toMatchObject({ candidate: true, expired: false, skipReason: "restore_point_key_not_durable" });
+    expect(await f.expire({ dryRun: true })).toMatchObject({ candidate: true, expired: false, skipReason: null });
+    expect(await exists(f.cwd)).toBe(true);
+    expect(await f.ledger()).toEqual([]);
+  });
+
+  it("leaves ignored build output out of the restore point but keeps tracked output and ignored files", async () => {
+    const f = await fixture();
+    const repo = path.join(f.cwd, "repo");
+    await fs.mkdir(path.join(repo, "site", "dist"), { recursive: true });
+    await fs.mkdir(path.join(repo, "pipeline", "out"), { recursive: true });
+    await fs.mkdir(path.join(repo, "build"), { recursive: true });
+    await fs.writeFile(path.join(repo, ".gitignore"), "site/dist/\npipeline/out/\n.env\n");
+    await fs.writeFile(path.join(repo, "site", "index.ts"), "export {};\n");
+    await fs.writeFile(path.join(repo, "build", "tracked.txt"), "tracked\n");
+    await fs.writeFile(path.join(repo, ".env"), "SECRET=kept\n");
+    await fs.writeFile(path.join(repo, "site", "dist", "bundle.js"), "x".repeat(4096));
+    await fs.writeFile(path.join(repo, "pipeline", "out", "page.pdf"), "y".repeat(4096));
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+    git("init", "-q");
+    git("add", ".gitignore", "site/index.ts", "build/tracked.txt");
+    git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "init");
+    const limits = { maxFiles: 20_000, maxFileBytes: 1024 * 1024, maxTotalBytes: 64 * 1024 };
+    const result = await f.expire({ restorePoint: { storage: getStorageService(), keyDurable: true, limits } });
+    expect(result, JSON.stringify(result)).toMatchObject({ expired: true, restorePoint: true });
+    const state = readTaskDirectoryRetention(await f.row())!;
+    expect(state.restorePoint.excluded).toBe(3);
+    expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(await fs.readFile(path.join(repo, ".env"), "utf8")).toBe("SECRET=kept\n");
+    expect(await fs.readFile(path.join(repo, "build", "tracked.txt"), "utf8")).toBe("tracked\n");
+    expect(await fs.readFile(path.join(repo, "site", "index.ts"), "utf8")).toBe("export {};\n");
+    expect(await exists(path.join(repo, "site", "dist"))).toBe(false);
+    expect(await exists(path.join(repo, "pipeline", "out"))).toBe(false);
+    expect(execFileSync("git", ["-C", repo, "status", "--porcelain"], { encoding: "utf8" })).toBe("");
+  });
+
+  it("keeps ignored build output outside a repository", async () => {
+    const f = await fixture();
+    await fs.mkdir(path.join(f.cwd, "dist"));
+    await fs.writeFile(path.join(f.cwd, ".gitignore"), "dist/\n");
+    await fs.writeFile(path.join(f.cwd, "dist", "only-copy.txt"), "not regenerable\n");
+    expect(await f.expire()).toMatchObject({ expired: true });
+    expect(readTaskDirectoryRetention(await f.row())!.restorePoint.excluded).toBe(1);
+    expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(await fs.readFile(path.join(f.cwd, "dist", "only-copy.txt"), "utf8")).toBe("not regenerable\n");
   });
 
   it("rolls back when the directory changes after it was saved", async () => {
@@ -268,16 +323,30 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
     expect(readTaskDirectoryRetention(await f.row())).toMatchObject({ removed: true });
   });
 
-  it("never follows a task directory that is a symbolic link", async () => {
+  it("reports a task directory moved elsewhere and never follows its link", async () => {
     const f = await fixture();
     const moved = path.join(root, `moved-${f.issueId}`);
     await fs.rename(f.cwd, moved);
     await fs.symlink(moved, f.cwd);
-    expect(await f.expire()).toMatchObject({ expired: false, skipReason: "unsafe_task_directory" });
+    expect(await f.expire({ dryRun: true })).toMatchObject({ candidate: false, skipReason: "relocated_task_directory" });
+    expect(await f.expire()).toMatchObject({ expired: false, skipReason: "relocated_task_directory" });
+    expect(await f.service().sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+    expect(await fs.readlink(f.cwd)).toBe(moved);
     expect(await fs.readFile(path.join(moved, "report.md"), "utf8")).toBe("final report\n");
+    expect(await exists(path.join(moved, "node_modules", "dep", "index.js"))).toBe(true);
+    expect((await f.row()).status).toBe("active");
     expect(await f.ledger()).toEqual([]);
     await fs.rm(f.cwd);
     await fs.rm(moved, { recursive: true });
+  });
+
+  it("never follows a task directory link whose target is gone", async () => {
+    const f = await fixture();
+    await fs.rm(f.cwd, { recursive: true });
+    await fs.symlink(path.join(root, `missing-${f.issueId}`), f.cwd);
+    expect(await f.expire()).toMatchObject({ expired: false, skipReason: "unsafe_task_directory" });
+    expect((await fs.lstat(f.cwd)).isSymbolicLink()).toBe(true);
+    await fs.rm(f.cwd);
   });
 
   it("reopens an empty directory with a warning when the saved files expired", async () => {
@@ -424,13 +493,37 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
       expect(await exists(o.cwd)).toBe(true);
     });
 
-    it("never follows an orphan that is a symbolic link", async () => {
+    it("reports an orphan moved elsewhere and never follows its link", async () => {
       const companyId = randomUUID(), issueId = randomUUID();
       const parent = path.dirname(await materializeIsolatedTaskDirectory({ companyId, issueId }));
       await fs.rmdir(path.join(parent, issueId));
       await fs.symlink(outside, path.join(parent, issueId));
-      expect((await sweep()).results).toMatchObject([{ outcome: "skipped", reason: "unsafe_task_directory" }]);
+      expect((await sweep()).results).toMatchObject([{ outcome: "skipped", reason: "relocated_task_directory" }]);
+      expect(await fs.readlink(path.join(parent, issueId))).toBe(outside);
       expect(await fs.readFile(path.join(outside, "keep.txt"), "utf8")).toBe("outside\n");
+    });
+
+    it("never follows an orphan link whose target is gone", async () => {
+      const companyId = randomUUID(), issueId = randomUUID();
+      const parent = path.dirname(await materializeIsolatedTaskDirectory({ companyId, issueId }));
+      await fs.rmdir(path.join(parent, issueId));
+      await fs.symlink(path.join(root, `missing-${issueId}`), path.join(parent, issueId));
+      expect((await sweep()).results).toMatchObject([{ outcome: "skipped", reason: "unsafe_task_directory" }]);
+      expect((await fs.lstat(path.join(parent, issueId))).isSymbolicLink()).toBe(true);
+    });
+
+    it("reports a closed bound workspace moved elsewhere only once it is otherwise due", async () => {
+      const f = await fixture({ status: "archived" });
+      const moved = path.join(root, `moved-${f.issueId}`);
+      await fs.rename(f.cwd, moved);
+      await fs.symlink(moved, f.cwd);
+      expect((await sweep()).results).toMatchObject([{ issueId: f.issueId, outcome: "skipped", reason: "relocated_task_directory",
+        executionWorkspaceId: f.workspaceId }]);
+      expect(await fs.readlink(f.cwd)).toBe(moved);
+      expect(await fs.readFile(path.join(moved, "report.md"), "utf8")).toBe("final report\n");
+      expect(await f.ledger()).toEqual([]);
+      await fs.rm(f.cwd);
+      await fs.rm(moved, { recursive: true });
     });
 
     it("preserves an archived bound workspace's surviving folder before removing it, and reopen restores it", async () => {

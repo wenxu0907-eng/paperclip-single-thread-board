@@ -3755,7 +3755,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const expiration = await expireIsolatedTaskDirectory(db, workspace, { dryRun: settings.dryRun, now: now(), notBefore, signal,
           beforeDelete: opts.beforeTerminalWorkspaceCleanup,
           restorePoint: opts.gitRestorePoints ? { storage: opts.gitRestorePoints.storage, keyDurable: opts.gitRestorePoints.keyDurable } : undefined });
-        if (expiration.candidate) result.eligible += 1;
+        const removable = expiration.candidate && !expiration.skipReason;
+        if (removable) result.eligible += 1;
         if (expiration.expired) result.archived += 1;
         const retryAt = !expiration.expired && isRetryableTaskDirectorySkip(expiration.skipReason) ? now().getTime() + TASK_DIRECTORY_RETRY_MS : null;
         if (retryAt !== null) terminalWorkspaceDeadlines.set(workspace.id, retryAt);
@@ -3764,7 +3765,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         else remember(taskDirectoryRowSkips, workspace.id, { updatedAt: workspace.updatedAt.getTime(), retryAt, issueId: workspace.sourceIssueId });
         logger.info({ event: "execution_workspace.task_directory_retention", executionWorkspaceId: workspace.id,
           companyId: workspace.companyId, sourceIssueId: workspace.sourceIssueId, dryRun: settings.dryRun,
-          outcome: expiration.expired ? "removed" : settings.dryRun && expiration.candidate ? "dry_run" : "skipped", ...expiration },
+          outcome: expiration.expired ? "removed" : settings.dryRun && removable ? "dry_run" : "skipped", ...expiration },
         "Isolated task directory retention inspected");
       };
 
