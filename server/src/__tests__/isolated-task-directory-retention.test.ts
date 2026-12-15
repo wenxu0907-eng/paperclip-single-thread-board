@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
   activityLog,
@@ -612,6 +612,135 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
       expect(second.results).toHaveLength(1);
       expect(second.next).toBeNull();
       for (const folder of folders) expect(await exists(folder.cwd)).toBe(false);
+    });
+  });
+  describe("external workspace storage root", () => {
+    let storage: string;
+    let cold: string;
+    const sweep = (overrides: Partial<Parameters<typeof sweepIsolatedTaskDirectories>[1]> = {}) => sweepIsolatedTaskDirectories(db, {
+      dryRun: false, now: new Date(), orphanGraceMs: 7 * DAY_MS, terminalDelayMs: 3 * DAY_MS,
+      restorePoint: { storage: getStorageService(), keyDurable: true }, ...overrides });
+    const useStorageRoot = () => {
+      process.env.PAPERCLIP_WORKSPACE_STORAGE_ROOT = storage;
+      process.env.PAPERCLIP_WORKSPACE_RELOCATED_ROOTS = cold;
+      process.env.PAPERCLIP_WORKSPACE_STORAGE_MIN_FREE_GB = "0";
+    };
+    const useInstanceRoot = () => {
+      delete process.env.PAPERCLIP_WORKSPACE_STORAGE_ROOT;
+      delete process.env.PAPERCLIP_WORKSPACE_RELOCATED_ROOTS;
+    };
+    /** Move a task directory to the cold store by hand and leave a link, as the operator did. */
+    async function relocate(cwd: string, companyId: string, issueId: string) {
+      const target = path.join(cold, companyId, issueId);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.rename(cwd, target);
+      await fs.symlink(target, cwd);
+      return target;
+    }
+    beforeAll(() => {
+      storage = path.join(root, "volume");
+      cold = path.join(root, "volume-cold");
+    });
+    beforeEach(async () => {
+      await fs.mkdir(storage, { recursive: true });
+      await fs.mkdir(cold, { recursive: true });
+      useStorageRoot();
+    });
+    afterEach(async () => {
+      useInstanceRoot();
+      delete process.env.PAPERCLIP_WORKSPACE_STORAGE_MIN_FREE_GB;
+      await fs.rm(storage, { recursive: true, force: true });
+      await fs.rm(cold, { recursive: true, force: true });
+    });
+
+    it("retains and restores a workspace created under the storage root", async () => {
+      const f = await fixture({ status: "archived" });
+      expect(path.relative(storage, f.cwd).split(path.sep)[0]).toBe("isolated-workspaces");
+      expect((await sweep()).results).toMatchObject([{ issueId: f.issueId, outcome: "preserved_and_removed", executionWorkspaceId: f.workspaceId }]);
+      expect(await exists(f.cwd)).toBe(false);
+      expect(await f.ledger()).toMatchObject([{ status: "active" }]);
+      expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+      await expectRestored(f.cwd);
+    });
+
+    it("still reclaims an orphan left under the old instance root after the move", async () => {
+      useInstanceRoot();
+      const companyId = randomUUID(), issueId = randomUUID();
+      const cwd = await materializeIsolatedTaskDirectory({ companyId, issueId });
+      await fs.writeFile(path.join(cwd, "left.txt"), "left behind\n");
+      await age(cwd, new Date(Date.now() - 10 * DAY_MS));
+      useStorageRoot();
+      expect(path.relative(storage, cwd).startsWith("..")).toBe(true);
+      expect((await sweep()).results).toMatchObject([{ issueId, outcome: "removed" }]);
+      expect(await exists(cwd)).toBe(false);
+    });
+
+    it("reclaims a relocated orphan's external target and its link together", async () => {
+      useInstanceRoot();
+      const companyId = randomUUID(), issueId = randomUUID();
+      const link = await materializeIsolatedTaskDirectory({ companyId, issueId });
+      await fs.writeFile(path.join(link, "left.txt"), "left behind\n");
+      await fs.symlink(outside, path.join(link, "outside-link"));
+      const target = await relocate(link, companyId, issueId);
+      await age(target, new Date(Date.now() - 10 * DAY_MS));
+      useStorageRoot();
+
+      const dry = await sweep({ dryRun: true });
+      expect(dry.results).toMatchObject([{ issueId, outcome: "dry_run" }]);
+      expect(dry.results[0]!.candidateBytes).toBeGreaterThan(0);
+      expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+      expect(await exists(target)).toBe(true);
+
+      const batch = await sweep();
+      expect(batch.results).toMatchObject([{ issueId, outcome: "removed", reason: null }]);
+      expect(batch.results[0]!.reclaimedBytes).toBeGreaterThan(0);
+      expect(await exists(link)).toBe(false);
+      expect(await exists(target)).toBe(false);
+      expect(await fs.readdir(path.dirname(target))).toEqual([]);
+      expect(await fs.readFile(path.join(outside, "keep.txt"), "utf8")).toBe("outside\n");
+    });
+
+    it("keeps a recently used relocated orphan, judging age by the external target", async () => {
+      useInstanceRoot();
+      const companyId = randomUUID(), issueId = randomUUID();
+      const link = await materializeIsolatedTaskDirectory({ companyId, issueId });
+      await fs.writeFile(path.join(link, "fresh.txt"), "fresh\n");
+      const target = await relocate(link, companyId, issueId);
+      useStorageRoot();
+      expect((await sweep()).results).toMatchObject([{ issueId, outcome: "skipped", reason: "recently_modified" }]);
+      expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+      expect(await exists(path.join(target, "fresh.txt"))).toBe(true);
+    });
+
+    it("never follows a link to a same-named directory outside the relocation roots", async () => {
+      useInstanceRoot();
+      const companyId = randomUUID(), issueId = randomUUID();
+      const link = await materializeIsolatedTaskDirectory({ companyId, issueId });
+      const stray = path.join(root, "stray", companyId, issueId);
+      await fs.mkdir(path.dirname(stray), { recursive: true });
+      await fs.rename(link, stray);
+      await fs.symlink(stray, link);
+      await age(stray, new Date(Date.now() - 10 * DAY_MS));
+      useStorageRoot();
+      expect((await sweep()).results).toMatchObject([{ issueId, outcome: "skipped", reason: "relocated_task_directory" }]);
+      expect(await fs.readlink(link)).toBe(stray);
+      expect(await exists(stray)).toBe(true);
+      await fs.rm(path.join(root, "stray"), { recursive: true });
+    });
+
+    it("preserves a relocated bound workspace, removes target and link together, and reopen restores it", async () => {
+      useInstanceRoot();
+      const f = await fixture({ status: "archived" });
+      const target = await relocate(f.cwd, f.companyId, f.issueId);
+      useStorageRoot();
+      expect((await sweep()).results).toMatchObject([{ issueId: f.issueId, outcome: "preserved_and_removed", executionWorkspaceId: f.workspaceId }]);
+      expect(await exists(f.cwd)).toBe(false);
+      expect(await exists(target)).toBe(false);
+      expect(await fs.readdir(path.dirname(target))).toEqual([]);
+      expect(readTaskDirectoryRetention(await f.row())).toMatchObject({ removed: true });
+      expect(await f.ledger()).toMatchObject([{ status: "active" }]);
+      expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+      await expectRestored(f.cwd);
     });
   });
 });
