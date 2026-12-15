@@ -1,11 +1,13 @@
 import type { Db } from "@paperclipai/db";
 import path from "node:path";
 import fs from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import type { TaskWorkspaceIntent } from "@paperclipai/shared";
 import { isGitHubHttpsRemoteUrl, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { assertWorkspaceStorageAvailable, resolvePaperclipWorkspaceStorageRoot, workspaceStorageRoots } from "../workspace-storage.js";
 import { materializeManagedProjectWorkspace } from "./managed-repository-checkout.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { isRestrictedWorkspaceSourceDenial } from "./workspace-source-restriction.js";
@@ -17,7 +19,18 @@ export function isolatedRemoteSourcePath(companyId: string, issueId: string): st
   if ([companyId, issueId].some(id => !/^[a-zA-Z0-9_-]+$/.test(id))) {
     throw new Error("Invalid isolated repository source identity");
   }
-  return path.join(resolvePaperclipInstanceRoot(), "isolated-repository-sources", companyId, issueId, "checkout");
+  const [current, ...legacy] = workspaceStorageRoots().map(root => isolatedRemoteSourcePathUnder(root, companyId, issueId));
+  // A checkout cloned before the storage root moved stays where it is until it is migrated.
+  return existsSync(current!) ? current! : legacy.find(candidate => existsSync(candidate)) ?? current!;
+}
+
+function isolatedRemoteSourcePathUnder(root: string, companyId: string, issueId: string) {
+  return path.join(root, "isolated-repository-sources", companyId, issueId, "checkout");
+}
+
+/** The storage root a checkout path was built from. */
+function isolatedRemoteSourceRoot(cwd: string) {
+  return path.resolve(cwd, "..", "..", "..", "..");
 }
 
 export function recordedIsolatedRemoteSource(input: {
@@ -38,7 +51,7 @@ export function recordedIsolatedRemoteSource(input: {
 }
 
 async function assertRemoteSourceIdentity(cwd: string, repoUrl: string) {
-  const root = resolvePaperclipInstanceRoot();
+  const root = isolatedRemoteSourceRoot(cwd);
   const canonicalCwd = await fs.realpath(cwd);
   if (canonicalCwd !== path.join(await fs.realpath(root), path.relative(root, cwd))) {
     throw new Error("Isolated repository source path changed");
@@ -93,7 +106,9 @@ export async function materializeIsolatedRemoteWorkspaceSource(input: {
 }): Promise<string> {
   const cwd = isolatedRemoteSourcePath(input.companyId, input.issueId);
   const canonicalCwd = await measureRunPhase("workspace.materialize.directories", async () => {
-    const root = resolvePaperclipInstanceRoot();
+    const root = isolatedRemoteSourceRoot(cwd);
+    // Refuse before mkdir: an unmounted volume must never turn into a folder on the internal disk.
+    if (root === resolvePaperclipWorkspaceStorageRoot()) await assertWorkspaceStorageAvailable(root);
     await fs.mkdir(root, { recursive: true });
     const canonicalRoot = await fs.realpath(root);
     let parent = canonicalRoot;

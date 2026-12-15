@@ -52,6 +52,7 @@ import { conflict, unprocessable } from "../errors.js";
 import { registerIdleLocalWorkProbe, type IdleLocalWork } from "./idle-local-work.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { resolveHomeAwarePath } from "../home-paths.js";
+import { assertWorkspaceStorageAvailable } from "../workspace-storage.js";
 import { hasVerifiedWorktreeSeedManifest, isVerifiedWorktreeSeedManifest } from "../worktree-seed-manifest.js";
 import {
   buildManagedWorkspaceGuestEnv,
@@ -3571,6 +3572,8 @@ export async function realizeExecutionWorkspace(input: {
   ];
   const currentBaseRefSha = await resolveBaseRefSha(repoRoot, baseRef);
 
+  // A worktree parent under the workspace storage root must be on its mounted volume first.
+  await assertWorkspaceStorageAvailable(worktreeParentDir);
   await fs.mkdir(worktreeParentDir, { recursive: true });
 
   async function reuseExistingWorktree(reusablePath: string, effectiveBranchName = branchName, extraWarnings: string[] = []) {

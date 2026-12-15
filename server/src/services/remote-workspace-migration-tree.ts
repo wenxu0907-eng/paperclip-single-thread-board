@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, workspaceOperations, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { classifyWorkspaceStoragePath, workspaceStorageRoots } from "../workspace-storage.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { assertCurrentWorkspaceSourceHeld, managedProjectSourceIdentity, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
@@ -66,12 +67,18 @@ export type WorkspaceSourceScope = {
   importedChildren?: Array<{ operationId: string; sourcePath: string }>;
 };
 
+/** Segments of `root` under whichever storage root holds its task namespace, else under the instance root. */
+async function managedSegments(root: string, instance: string) {
+  const storage = await Promise.all(workspaceStorageRoots().map(physicalPath));
+  return classifyWorkspaceStoragePath(root, storage)?.segments ?? path.relative(instance, root).split(path.sep);
+}
+
 export async function requiresOnlineOrdinarySource(workspace: Workspace): Promise<boolean> {
   if (workspace.providerType !== "local_fs" || workspace.repoUrl || workspace.branchName) return false;
   const instance = await physicalPath(resolvePaperclipInstanceRoot());
   for (const cwd of localWorkspaceSourcePaths(workspace)) {
     const root = await physicalPath(cwd);
-    const parts = path.relative(instance, root).split(path.sep);
+    const parts = await managedSegments(root, instance);
     const managed = parts[1] === workspace.companyId && Boolean(workspace.sourceIssueId) && (
       parts[0] === "projects" && parts.length === 4 && /^[a-f0-9-]{36}$/.test(parts[2])
       || parts[2] === workspace.sourceIssueId && (parts[0] === "isolated-workspaces" && parts.length === 3
@@ -89,7 +96,7 @@ export async function inspectOnlineOrdinarySource(db: ReadDb, workspace: Workspa
   if (!workspace.cwd || workspace.providerType !== "local_fs" || workspace.repoUrl || workspace.branchName) return null;
   const root = await physicalPath(workspace.cwd);
   const instance = await physicalPath(resolvePaperclipInstanceRoot());
-  const parts = path.relative(instance, root).split(path.sep);
+  const parts = await managedSegments(root, instance);
   const isolated = workspace.sourceIssueId && ["isolated_workspace", "shared_workspace"].includes(workspace.mode)
     && parts[1] === workspace.companyId && parts[2] === workspace.sourceIssueId
     && (parts[0] === "isolated-workspaces" && parts.length === 3

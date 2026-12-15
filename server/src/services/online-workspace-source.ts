@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { PAPERCLIP_WORKSPACE_STORAGE_NAMESPACES, workspaceStorageRoots } from "../workspace-storage.js";
 import { inspectImportedWorkspaceSourcePaths, inspectOnlineOrdinarySource, physicalPath, requiresOnlineOrdinarySource, type WorkspaceSourceScope } from "./remote-workspace-migration-tree.js";
 import { workspaceSourceIdentities } from "./workspace-source-lock.js";
 import { readNestedWorkspaceGitSourceRoots, readWorkspaceGitLinkedRoots, readWorkspaceGitSourceRoots, type WorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
@@ -176,9 +177,10 @@ export async function inspectOnlineWorkspaceSource(db: ReadDb, workspace: Worksp
   const issueIds = [...new Set([...physicalIssueIds, ...included.map(node => node.row.sourceIssueId!)])].sort();
   if (issueIds.length + projectIds.size > 128) return null;
   const instance = await physicalPath(resolvePaperclipInstanceRoot());
+  const storageRoots = [...new Set(await Promise.all(workspaceStorageRoots().map(physicalPath)))];
   const gitSourceRoots = [...[...projectIds].map(id => path.join(instance, "projects", workspace.companyId, id)),
-    ...issueIds.flatMap(id => ["isolated-workspaces", "isolated-workspace-attempts", "isolated-repository-sources"].map(kind =>
-      path.join(instance, kind, workspace.companyId, id, ...(kind === "isolated-repository-sources" ? ["checkout"] : []))))].sort();
+    ...storageRoots.flatMap(storage => issueIds.flatMap(id => PAPERCLIP_WORKSPACE_STORAGE_NAMESPACES.map(kind =>
+      path.join(storage, kind, workspace.companyId, id, ...(kind === "isolated-repository-sources" ? ["checkout"] : [])))))].sort();
   const owned = (target: string) => gitSourceRoots.some(root => target === root || target.startsWith(root + path.sep));
   let after: string | undefined;
   for (let page = 0; ; page++) {
