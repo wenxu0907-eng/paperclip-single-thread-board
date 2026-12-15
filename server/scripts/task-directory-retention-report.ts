@@ -21,7 +21,7 @@ import type { StorageService } from "../src/storage/types.js";
 import {
   expireIsolatedTaskDirectory,
   isIsolatedTaskDirectoryWorkspace,
-  isolatedTaskDirectoriesRoot,
+  isolatedTaskDirectoriesRoots,
   sweepIsolatedTaskDirectories,
 } from "../src/services/isolated-task-directory-retention.js";
 
@@ -39,8 +39,10 @@ type Row = { path: "row" | "folder"; companyId: string; issueId: string; workspa
 async function main() {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
   const db = createDb(process.env.DATABASE_URL);
-  const root = await isolatedTaskDirectoriesRoot();
-  if (!root) throw new Error("instance root not found");
+  // The storage root first, then the instance root it replaced (PAPERCLIP_WORKSPACE_STORAGE_ROOT).
+  const roots = await isolatedTaskDirectoriesRoots();
+  if (roots.length === 0) throw new Error("instance root not found");
+  const root = roots.join(", ");
   const now = new Date();
   const restorePoint = { storage: {} as StorageService, keyDurable: true };
   const rows: Row[] = [];
@@ -82,7 +84,9 @@ async function main() {
   }
   for (const row of rows) {
     if (row.reason !== "relocated_task_directory") continue;
-    row.link = await fs.readlink(path.join(root, row.companyId, row.issueId)).catch(() => undefined);
+    for (const base of roots) {
+      row.link ??= await fs.readlink(path.join(base, row.companyId, row.issueId)).catch(() => undefined);
+    }
   }
 
   const restorePointsEnabled = process.env.PAPERCLIP_GIT_RESTORE_POINTS_ENABLED === "true";
@@ -108,7 +112,7 @@ async function main() {
   for (const row of reclaim) console.log(`  ${row.path.padEnd(6)} ${gb(row.bytes).padStart(9)}  ${row.companyId}/${row.issueId}`);
   const relocated = rows.filter(row => row.reason === "relocated_task_directory");
   if (relocated.length > 0) {
-    console.log(`\nRelocated (link kept, never followed), otherwise due for reclaim: ${relocated.length}`);
+    console.log(`\nRelocated outside PAPERCLIP_WORKSPACE_RELOCATED_ROOTS (link kept, never followed), otherwise due: ${relocated.length}`);
     for (const row of relocated) console.log(`  ${row.companyId}/${row.issueId} -> ${row.link ?? "?"}`);
   }
 }
