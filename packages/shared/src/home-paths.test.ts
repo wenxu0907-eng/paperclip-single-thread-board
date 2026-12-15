@@ -49,6 +49,7 @@ describe("home path resolution", () => {
   it("moves every agent workspace namespace, and nothing else, under the configured storage root", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-home-paths-"));
     process.env.PAPERCLIP_HOME = home;
+    delete process.env.PAPERCLIP_INSTANCE_ID;
     process.env.PAPERCLIP_WORKSPACE_STORAGE_ROOT = "  /Volumes/Workspace/paperclip-workspaces  ";
 
     expect(resolvePaperclipWorkspaceStorageRoot()).toBe("/Volumes/Workspace/paperclip-workspaces");
