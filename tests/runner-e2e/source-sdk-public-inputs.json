@@ -266,7 +266,7 @@
     "packages/shared/src/google-workspace-connectors.ts": "212243767bb35d116c801d9444be84e47b0777d6",
     "packages/shared/src/grok-bot.ts": "9de68f00e7926c397729ff62bf8e277f5a41c525",
     "packages/shared/src/heartbeat-inbox.ts": "227dc89705c20460ca02194091cb162e11503186",
-    "packages/shared/src/home-paths.test.ts": "28ba57839c1deccd5c7350179e80c7f872fa77e7",
+    "packages/shared/src/home-paths.test.ts": "0bb479e4ab64844cf4fd771adc9b8b7bcc23a98a",
     "packages/shared/src/home-paths.ts": "08008ea947e42c3eee82fa54554bd4f8052da979",
     "packages/shared/src/humanize-connection.test.ts": "ba9e90a44c63452b0bf9f733adb90241921e8eca",
     "packages/shared/src/humanize-connection.ts": "fbd414476a0ef7106a7c80d8572208781b091699",
