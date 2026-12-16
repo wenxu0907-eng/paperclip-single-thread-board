@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import {
   basename,
   dirname,
@@ -209,6 +209,27 @@ export function remoteRunnerWorkingDirectoryMoved(
       savedWorkingDirectory !== posix.parse(savedWorkingDirectory).root &&
       savedWorkingDirectory !== assigned,
   );
+}
+
+/**
+ * Where a saved session's working directory no longer resolves for this run:
+ * a remote runner was assigned a different root, or a local directory was
+ * moved or removed (a workspace storage migration, retention cleanup). The
+ * saved session cannot resume there, so recovery treats it as incompatible
+ * state instead of retrying the same missing path.
+ */
+export function persistedWorkingDirectoryUnavailable(
+  savedWorkingDirectory: string,
+  environment: NodeJS.ProcessEnv,
+  authority: CodexWorkingDirectoryAuthority,
+): "moved" | "missing" | null {
+  if (authority === "remote_runner") {
+    return remoteRunnerWorkingDirectoryMoved(savedWorkingDirectory, environment) ? "moved" : null;
+  }
+  if (authority === "local_filesystem") {
+    return savedWorkingDirectory.trim() && !existsSync(resolve(savedWorkingDirectory)) ? "missing" : null;
+  }
+  return null;
 }
 
 function validateRemoteRunnerWorkingDirectory(

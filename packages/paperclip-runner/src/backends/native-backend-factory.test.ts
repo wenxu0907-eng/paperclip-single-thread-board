@@ -431,6 +431,29 @@ describe("native backend factory", () => {
     expect(transport.calls).toEqual([]);
   });
 
+  // A workspace storage migration or retention cleanup moved the local
+  // directory a session was saved in. Resuming there fails on every retry, so
+  // it is the same incompatible state as a moved remote root: the next run
+  // starts a fresh provider session in the task's current workspace.
+  it.each([
+    ["Codex", execution()],
+    ["ACPX Claude", acpxExecution("claude")],
+  ])("declines to recover a %s session saved in a local directory that no longer exists", async (_label, input) => {
+    const transport = new FakeCodexTransport();
+    const factory = vi.fn(() => transport);
+    const backend = createNativeSessionBackend(input, { codexTransportFactory: factory });
+    const { snapshot } = movedRootRecovery(input);
+    const missing = join(mkdtempSync(join(tmpdir(), "paperclip-moved-")), "gone");
+    const recovered = await backend.recoverSession!({ ...snapshot, workingDirectory: missing } as never,
+      { signal: new AbortController().signal });
+    expect(recovered).toEqual({
+      recovered: false,
+      reason: "persisted session working directory no longer exists",
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
+    });
+    expect(factory).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["an active turn", { activeTurnId: "turn-in-flight" }],
     ["a pending runtime request", { pendingRuntimeRequests: [{ requestId: "request-1" }] }],
