@@ -38,7 +38,7 @@ import {
 import {
   boundedCodexValue,
   codexThreadWorkingDirectory,
-  remoteRunnerWorkingDirectoryMoved,
+  persistedWorkingDirectoryUnavailable,
   validateCodexWorkingDirectory as validateWorkingDirectory,
 } from "./codex-boundaries.js";
 import {
@@ -430,8 +430,9 @@ export class CodexAppServerDriver implements HarnessDriver {
         reason: "persisted session identity is incomplete",
       };
     }
-    // A session saved under an abandoned remote workspace root cannot resume
-    // in the newly assigned root. When it holds no in-flight turn or runtime
+    // A session saved under a working directory this run can no longer use
+    // (an abandoned remote workspace root, or a local directory that was moved
+    // or removed) cannot resume. When it holds no in-flight turn or runtime
     // request (a follow-up's inherited checkpoint, for example), decline
     // before any Runner or provider process starts, so the runtime's recovery
     // policy decides: a replacement in the assigned workspace, or the
@@ -440,20 +441,22 @@ export class CodexAppServerDriver implements HarnessDriver {
     // not a transient failure. A session with an in-flight turn or runtime
     // request may have an external effect nothing here can prove settled, so
     // it is never replaced: it stops by name for an operator to reconcile.
-    if (
-      snapshot.workingDirectory &&
-      this.#options.workingDirectoryAuthority === "remote_runner" &&
-      remoteRunnerWorkingDirectoryMoved(snapshot.workingDirectory, this.#options.environment)
-    ) {
+    const unavailable = snapshot.workingDirectory
+      ? persistedWorkingDirectoryUnavailable(snapshot.workingDirectory, this.#options.environment ?? process.env, this.#options.workingDirectoryAuthority ?? "local_filesystem")
+      : null;
+    if (unavailable) {
+      const where = unavailable === "moved"
+        ? "persisted session working directory is not the assigned remote workspace"
+        : "persisted session working directory no longer exists";
       return persistedSessionInFlight(snapshot)
         ? {
             recovered: false,
-            reason: "persisted session working directory is not the assigned remote workspace, and a provider turn or runtime request was in flight",
+            reason: `${where}, and a provider turn or runtime request was in flight`,
             failureClass: PROVIDER_SIDE_EFFECT_PENDING,
           }
         : {
             recovered: false,
-            reason: "persisted session working directory is not the assigned remote workspace",
+            reason: where,
             failureClass: PROVIDER_STATE_INCOMPATIBLE,
           };
     }
