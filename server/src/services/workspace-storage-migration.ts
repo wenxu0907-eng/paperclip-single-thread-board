@@ -208,9 +208,15 @@ async function find(root: string, args: string[]) {
 /** Every file inside or linked to `item` whose stored absolute path changes when it moves. */
 async function fileRewrites(item: Pick<MigrationItem, "physical">, prefixes: ReadonlyArray<readonly [string, string]>): Promise<FileRewrite[]> {
   const rewrites: FileRewrite[] = [];
-  const add = (rewrite: Omit<FileRewrite, "to">) => {
+  const add = async (rewrite: Omit<FileRewrite, "to">) => {
     const to = rewritePaths(rewrite.from, prefixes);
-    if (to !== rewrite.from) rewrites.push({ ...rewrite, to });
+    if (to === rewrite.from) return;
+    // One spelling per file: a worktree's admin `gitdir` is reached both through a relocation
+    // link (from the worktree's `.git`) and physically (from the main repository); listing it
+    // twice made the second rewrite see the first one's result and abort the item.
+    const dir = await fs.realpath(path.dirname(rewrite.file)).catch(() => path.dirname(rewrite.file));
+    const file = path.join(dir, path.basename(rewrite.file));
+    if (!rewrites.some(existing => existing.file === file)) rewrites.push({ ...rewrite, file, to });
   };
   // `.git` files and directories, never walking into node_modules or a repository's own .git.
   const gitEntries = await find(item.physical, ["-name", "node_modules", "-prune", "-o", "-name", ".git", "-print0", "-prune"]);
@@ -221,27 +227,27 @@ async function fileRewrites(item: Pick<MigrationItem, "physical">, prefixes: Rea
       const text = await readSmall(entry);
       const match = text?.match(/^gitdir:\s*(.+?)\s*$/m);
       if (!text || !match) continue;
-      add({ file: entry, kind: "git_file", from: text });
+      await add({ file: entry, kind: "git_file", from: text });
       const back = path.join(path.resolve(path.dirname(entry), match[1]!), "gitdir");
       const backText = await readSmall(back);
-      if (backText) add({ file: back, kind: "git_worktree_gitdir", from: backText });
+      if (backText) await add({ file: back, kind: "git_worktree_gitdir", from: backText });
     } else if (stat?.isDirectory()) {
       // A main repository: each registered worktree's `gitdir` points at that worktree's `.git` file.
       for (const name of await listNames(path.join(entry, "worktrees"))) {
         const file = path.join(entry, "worktrees", name, "gitdir");
         const text = await readSmall(file);
-        if (text) add({ file, kind: "git_worktree_gitdir", from: text });
+        if (text) await add({ file, kind: "git_worktree_gitdir", from: text });
       }
     }
   }
   for (const link of await find(item.physical, ["-name", "node_modules", "-prune", "-o", "-name", ".git", "-prune", "-o", "-type", "l", "-print0"])) {
     const target = await fs.readlink(link).catch(() => null);
-    if (target && path.isAbsolute(target)) add({ file: link, kind: "absolute_link", from: target });
+    if (target && path.isAbsolute(target)) await add({ file: link, kind: "absolute_link", from: target });
   }
   // Shallow JSON manifests such as a fresh attempt's seed.json.
   for (const file of await find(item.physical, ["-maxdepth", "3", "-name", "node_modules", "-prune", "-o", "-type", "f", "-name", "*.json", "-print0"])) {
     const text = await readSmall(file);
-    if (text) add({ file, kind: "manifest", from: text });
+    if (text) await add({ file, kind: "manifest", from: text });
   }
   return rewrites;
 }
