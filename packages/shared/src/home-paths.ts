@@ -87,6 +87,39 @@ export function resolveDefaultBackupDir(input: {
   return path.resolve(resolvePaperclipInstanceRoot(input), "data", "backups");
 }
 
+/** Per-task workspace namespaces that live under the workspace storage root. */
+export const PAPERCLIP_WORKSPACE_STORAGE_NAMESPACES = [
+  "isolated-workspaces",
+  "isolated-workspace-attempts",
+  "isolated-repository-sources",
+] as const;
+export type PaperclipWorkspaceStorageNamespace = typeof PAPERCLIP_WORKSPACE_STORAGE_NAMESPACES[number];
+
+/** True when PAPERCLIP_WORKSPACE_STORAGE_ROOT moves agent workspaces off the instance root. */
+export function isPaperclipWorkspaceStorageRootConfigured(): boolean {
+  return Boolean(process.env.PAPERCLIP_WORKSPACE_STORAGE_ROOT?.trim());
+}
+
+/**
+ * Root that holds every per-task agent workspace namespace. Defaults to the instance root, so an
+ * unconfigured instance keeps today's layout; db/, data/, projects/, secrets/ and runtime/ never move.
+ */
+export function resolvePaperclipWorkspaceStorageRoot(input: {
+  homeDir?: string;
+  instanceId?: string;
+} = {}): string {
+  const raw = process.env.PAPERCLIP_WORKSPACE_STORAGE_ROOT?.trim();
+  if (raw) return path.resolve(expandHomePrefix(raw));
+  return resolvePaperclipInstanceRoot(input);
+}
+
+/** Agent-made git worktrees: `<storageRoot>/worktrees`, or `~/.paperclip/worktrees` when unconfigured. */
+export function resolvePaperclipAgentWorktreesDir(input: { homeDir?: string } = {}): string {
+  return isPaperclipWorkspaceStorageRootConfigured()
+    ? path.resolve(resolvePaperclipWorkspaceStorageRoot(), "worktrees")
+    : path.resolve(resolvePaperclipHomeDir(input.homeDir), "worktrees");
+}
+
 export function resolveHomeAwarePath(value: string): string {
   return path.resolve(expandHomePrefix(value));
 }

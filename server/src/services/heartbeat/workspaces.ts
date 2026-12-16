@@ -61,6 +61,7 @@ import {
   resolveManagedProjectWorkspaceDir,
   resolvePaperclipInstanceRoot,
 } from "../../home-paths.js";
+import { workspaceStorageRoots } from "../../workspace-storage.js";
 import {
   formatManagedGitWorktreeBranchInspection,
   inspectManagedGitWorktreeBranch,
@@ -3419,7 +3420,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       workspace,
       boundProjectWorkspace,
       candidateBaseCwds,
-      managedSourceRoot: resolvePaperclipInstanceRoot(),
+      // Projects stay under the instance root; isolated checkouts live under the storage root.
+      managedSourceRoot: [resolvePaperclipInstanceRoot(), ...workspaceStorageRoots()],
       materializeOriginalRepository: workspace.repoUrl && workspace.projectId ? async () => {
         const original = await ensureManagedProjectWorkspace({
           companyId: agent.companyId,

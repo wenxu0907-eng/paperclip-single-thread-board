@@ -106,7 +106,8 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   workspace: SourceWorkspace;
   boundProjectWorkspace: { id: string; companyId: string; projectId: string; cwd: string | null } | null;
   candidateBaseCwds: string[];
-  managedSourceRoot: string;
+  /** Roots that may hold managed candidates; each candidate is proven under the root that contains it. */
+  managedSourceRoot: string | string[];
   materializeOriginalRepository?: () => Promise<string>;
 }): Promise<string> {
   const workspace = input.workspace;
@@ -125,11 +126,17 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   if (!cwd || (workspace.cwd && workspace.providerRef && path.resolve(workspace.cwd) !== path.resolve(workspace.providerRef))) {
     fail(workspace, "source_path_unproven");
   }
+  const managedRoots = [input.managedSourceRoot].flat();
+  const containingRoot = (candidate: string) => managedRoots.find(root => {
+    const relative = path.relative(root, candidate);
+    return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  }) ?? managedRoots[0]!;
   const roots = async () => {
-    const canonicalRoot = await canonicalDirectory(input.managedSourceRoot);
-    if (!canonicalRoot) return new Set<string>();
     const candidates = await Promise.all(input.candidateBaseCwds.map(async candidate => {
-      const relative = path.relative(input.managedSourceRoot, candidate);
+      const root = containingRoot(candidate);
+      const canonicalRoot = await canonicalDirectory(root);
+      if (!canonicalRoot) return null;
+      const relative = path.relative(root, candidate);
       if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
       const resolved = await canonicalDirectory(candidate);
       // The configured instance root may be a symlink. A project or repository
@@ -189,7 +196,7 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   if (failedInspection) failInspection(workspace, failedInspection);
   if (workspace.repoUrl && input.materializeOriginalRepository) {
     if (input.candidateBaseCwds.length === 0 || !(await Promise.all(input.candidateBaseCwds.map(
-      candidate => canMaterializeManagedCandidate(input.managedSourceRoot, candidate),
+      candidate => canMaterializeManagedCandidate(containingRoot(candidate), candidate),
     ))).every(Boolean)) fail(workspace, "source_repository_unavailable");
     const materialized = await input.materializeOriginalRepository();
     const owner = await canonicalDirectory(materialized);

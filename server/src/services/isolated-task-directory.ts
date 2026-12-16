@@ -3,7 +3,7 @@ import { lstat, mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
-import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { assertWorkspaceStorageAvailable, resolvePaperclipWorkspaceStorageRoot, workspaceStorageRoots } from "../workspace-storage.js";
 
 /** A repository-free sandbox task needs isolation, but has no Git base. */
 export function shouldUseIsolatedTaskDirectory(input: {
@@ -26,19 +26,21 @@ export function shouldUseIsolatedTaskDirectory(input: {
 /** True when `cwd` is a per-task directory materialized by materializeIsolatedTaskDirectory. */
 export function isIsolatedTaskDirectoryPath(cwd: string | null | undefined): boolean {
   if (!cwd || !path.isAbsolute(cwd)) return false;
-  const root = path.resolve(resolvePaperclipInstanceRoot());
-  // Materialized paths are realpaths, so also compare against the resolved root.
-  let realRoot = root;
-  try {
-    realRoot = realpathSync(root);
-  } catch {
-    // A missing root has no task directories under it either way.
-  }
-  return [root, realRoot].some((base) => {
-    const segments = path.relative(base, path.resolve(cwd)).split(path.sep);
-    return (segments[0] === "isolated-workspaces" && segments.length === 3)
-      || (segments[0] === "isolated-workspace-attempts" && segments.length === 4);
+  // Materialized paths are realpaths, so also compare against each resolved root.
+  const bases = workspaceStorageRoots().flatMap((root) => {
+    try {
+      return [root, realpathSync(root)];
+    } catch {
+      // A missing root has no task directories under it either way.
+      return [root];
+    }
   });
+  return bases.some((base) => isTaskDirectorySegments(path.relative(base, path.resolve(cwd)).split(path.sep)));
+}
+
+function isTaskDirectorySegments(segments: string[]) {
+  return (segments[0] === "isolated-workspaces" && segments.length === 3)
+    || (segments[0] === "isolated-workspace-attempts" && segments.length === 4);
 }
 
 /** Stable across turns, separate from project roots and shared agent homes. */
@@ -54,20 +56,29 @@ export async function materializeIsolatedTaskDirectory(input: {
   if (identities.some((value) => !/^[a-zA-Z0-9_-]+$/.test(value))) {
     throw new Error("Invalid isolated task workspace identity");
   }
-  const root = resolvePaperclipInstanceRoot();
-  if (!input.reuseCwd) await mkdir(root, { recursive: true });
-  let cwd = await realpath(root);
+  let cwd: string;
   let namespace = input.attemptId ? "isolated-workspace-attempts" : "isolated-workspaces";
   if (input.reuseCwd) {
-    const segments = path.relative(cwd, input.reuseCwd).split(path.sep);
-    if (input.attemptId || path.resolve(input.reuseCwd) !== input.reuseCwd ||
-        segments[1] !== input.companyId || segments[2] !== input.issueId ||
-        !((segments[0] === "isolated-workspaces" && segments.length === 3) ||
-          (segments[0] === "isolated-workspace-attempts" && segments.length === 4 && /^[a-zA-Z0-9_-]+$/.test(segments[3])))) {
-      throw new Error("Isolated task workspace path is not this task's directory");
-    }
-    namespace = segments[0];
-    identities = segments.slice(1);
+    // A retained directory may still sit under the instance root it was created in before the
+    // storage root moved; it stays valid where it is until the migration moves it.
+    const reuseCwd = input.reuseCwd;
+    const match = input.attemptId || path.resolve(reuseCwd) !== reuseCwd ? null
+      : (await Promise.all(workspaceStorageRoots().map(root => realpath(root).catch(() => null))))
+        .filter((root): root is string => root !== null)
+        .map(root => ({ root, segments: path.relative(root, reuseCwd).split(path.sep) }))
+        .find(({ segments }) => segments[1] === input.companyId && segments[2] === input.issueId &&
+          ((segments[0] === "isolated-workspaces" && segments.length === 3) ||
+            (segments[0] === "isolated-workspace-attempts" && segments.length === 4 && /^[a-zA-Z0-9_-]+$/.test(segments[3]))));
+    if (!match) throw new Error("Isolated task workspace path is not this task's directory");
+    cwd = match.root;
+    namespace = match.segments[0];
+    identities = match.segments.slice(1);
+  } else {
+    const root = resolvePaperclipWorkspaceStorageRoot();
+    // Refuse before mkdir: an unmounted volume must never turn into a folder on the internal disk.
+    await assertWorkspaceStorageAvailable(root);
+    await mkdir(root, { recursive: true });
+    cwd = await realpath(root);
   }
   // A retry is a sibling namespace, never a descendant of the retained root.
   // An old copyback operation must not be able to overwrite its replacement.

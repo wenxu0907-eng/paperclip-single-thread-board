@@ -25,7 +25,7 @@ import { loadGitRestorePoint } from "./git-restore-point-storage.js";
 import { nestedWorktreeBranchPrefix, readLinkedNestedCheckout, repairMovedNestedRepositoryWorktree, withNestedRepositoryBaseLock } from "./nested-repository-worktrees.js";
 import { getStorageService } from "../storage/index.js";
 import { createIssueGitRemoteAuthProvider } from "./git-credentials.js";
-import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { workspaceStorageRoots } from "../workspace-storage.js";
 
 const execFile = promisify(execFileCallback);
 const SHA = /^[0-9a-f]{40}$/;
@@ -721,14 +721,23 @@ async function sourceDirectories(parent: string) {
 }
 
 export async function sweepOrphanedIsolatedRepositorySources(db: Db, options: { dryRun?: boolean; signal?: AbortSignal; after?: string | null; limit?: number } = {}) {
-  const root = path.join(resolvePaperclipInstanceRoot(), "isolated-repository-sources");
+  // Both the storage root and the instance root it replaced, until legacy checkouts are migrated.
+  const sources = new Map<string, Set<string>>();
+  for (const storage of workspaceStorageRoots()) {
+    const root = path.join(storage, "isolated-repository-sources");
+    for (const companyId of await sourceDirectories(root)) {
+      const issues = sources.get(companyId) ?? new Set<string>();
+      for (const issueId of await sourceDirectories(path.join(root, companyId))) issues.add(issueId);
+      sources.set(companyId, issues);
+    }
+  }
   const results: OrphanedIsolatedSourceResult[] = [];
   const limit = options.limit ?? 8;
   let inspected = 0;
   let lastPosition: string | null = null;
   const [afterCompany, afterIssue] = options.after?.split("/") ?? [];
-  for (const companyId of await sourceDirectories(root)) {
-    for (const issueId of await sourceDirectories(path.join(root, companyId))) {
+  for (const companyId of [...sources.keys()].sort()) {
+    for (const issueId of [...sources.get(companyId)!].sort()) {
       options.signal?.throwIfAborted();
       if (afterCompany !== undefined && (companyId < afterCompany || (companyId === afterCompany && issueId <= afterIssue!))) continue;
       if (inspected >= limit) return { results, next: lastPosition };

@@ -7,7 +7,7 @@ import { environmentLeases, executionWorkspaceRestorePoints, executionWorkspaces
   projectWorkspaces, withDedicatedDbConnection, workspaceRuntimeServices, type Db } from "@paperclipai/db";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
-import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { assertWorkspaceStorageAvailable, relocatedTaskDirectoryRoots, workspaceStorageRoots } from "../workspace-storage.js";
 import { openRestorePoint, sealRestorePoint, verifyRestorePointPayloadCandidate } from "./git-restore-point.js";
 import { notifyGitRestorePointWork } from "./git-restore-point-ledger.js";
 import { abandonGitRestorePoint, activateGitRestorePoints, readRestorePointObject, storeSealedRestorePoint } from "./git-restore-point-storage.js";
@@ -95,19 +95,24 @@ export function isRetryableTaskDirectorySkip(reason: string | null) {
   return reason !== null && RETRYABLE_SKIPS.has(reason);
 }
 
-async function instanceRoot() {
-  return fs.realpath(resolvePaperclipInstanceRoot()).catch(() => null);
+/** Every `isolated-workspaces` root, storage root first, then the instance root it replaced. */
+export async function isolatedTaskDirectoriesRoots() {
+  const roots = await Promise.all(workspaceStorageRoots().map(root => fs.realpath(root).catch(() => null)));
+  return [...new Set(roots.filter((root): root is string => root !== null).map(root => path.join(root, "isolated-workspaces")))];
 }
 
 export async function isolatedTaskDirectoriesRoot() {
-  const root = await instanceRoot();
-  return root ? path.join(root, "isolated-workspaces") : null;
+  return (await isolatedTaskDirectoriesRoots())[0] ?? null;
+}
+
+/** Where this task's directory may live: under the storage root, or still under the old instance root. */
+export async function taskDirectoryCandidates(companyId: string, issueId: string) {
+  if (!IDENTITY.test(companyId) || !IDENTITY.test(issueId)) return [];
+  return (await isolatedTaskDirectoriesRoots()).map(root => path.join(root, companyId, issueId));
 }
 
 export async function canonicalTaskDirectory(companyId: string, issueId: string) {
-  if (!IDENTITY.test(companyId) || !IDENTITY.test(issueId)) return null;
-  const root = await isolatedTaskDirectoriesRoot();
-  return root ? path.join(root, companyId, issueId) : null;
+  return (await taskDirectoryCandidates(companyId, issueId))[0] ?? null;
 }
 
 export function mayBeIsolatedTaskDirectoryWorkspace(workspace: Pick<Workspace, "sourceIssueId" | "strategyType" | "providerType" | "repoUrl" | "branchName" | "cwd" | "providerRef" | "mode">) {
@@ -119,7 +124,7 @@ export function mayBeIsolatedTaskDirectoryWorkspace(workspace: Pick<Workspace, "
 
 export async function isIsolatedTaskDirectoryWorkspace(workspace: Pick<Workspace, "companyId" | "sourceIssueId" | "strategyType" | "providerType" | "repoUrl" | "branchName" | "cwd" | "providerRef" | "mode">) {
   if (!mayBeIsolatedTaskDirectoryWorkspace(workspace)) return false;
-  return workspace.cwd === await canonicalTaskDirectory(workspace.companyId, workspace.sourceIssueId!);
+  return (await taskDirectoryCandidates(workspace.companyId, workspace.sourceIssueId!)).includes(workspace.cwd!);
 }
 
 function restorePointObjectKey(companyId: string, workspaceId: string, generation: number, id: string) {
@@ -179,23 +184,63 @@ function recordSkip(result: { skipReason: string | null; failure?: GitExpiration
   if (result.skipReason === "inspection_failed") result.failure = describeGitExpirationFailure(error);
 }
 
-async function directoryState(target: string) {
+type DirectoryState = { state: "missing" } | { state: "present"; physical: string } | { state: "relocated"; physical: string };
+
+/** Where a task directory's bytes really are. A recognized relocation reports its target as the
+ * physical directory; any other link is refused, so retention never follows an arbitrary link. */
+async function directoryState(target: string): Promise<DirectoryState> {
   const stat = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
-  if (!stat) return "missing" as const;
-  if (stat.isSymbolicLink()) throw new Error(await isRelocatedTaskDirectory(target) ? "relocated_task_directory" : "unsafe_task_directory");
+  if (!stat) return { state: "missing" };
+  if (stat.isSymbolicLink()) {
+    const physical = await relocatedTaskDirectoryTarget(target);
+    if (physical) return { state: "relocated", physical };
+    throw new Error(await isRelocatedTaskDirectory(target) ? "relocated_task_directory" : "unsafe_task_directory");
+  }
   if (!stat.isDirectory() || await fs.realpath(target) !== target) throw new Error("unsafe_task_directory");
-  return "present" as const;
+  return { state: "present", physical: target };
 }
 
-/** A task directory moved elsewhere and replaced by a link to its new place.
- * Retention never follows the link: removing either side alone would leave the
- * other dangling, so the folder is reported and left for the operator. */
+/** A task directory moved elsewhere and replaced by a link to its new place. */
 async function isRelocatedTaskDirectory(target: string) {
   const resolved = await fs.stat(target).catch(() => null);
   return Boolean(resolved?.isDirectory());
+}
+
+/**
+ * The real directory behind a link an operator left when moving a task directory by hand, only
+ * when it is provably that same task's directory: a private directory named `<companyId>/<issueId>`
+ * inside a configured relocation root (PAPERCLIP_WORKSPACE_RELOCATED_ROOTS or the storage root).
+ * Anything else stays a reported `relocated_task_directory` that retention never touches.
+ */
+export async function relocatedTaskDirectoryTarget(link: string): Promise<string | null> {
+  const issueId = path.basename(link), companyId = path.basename(path.dirname(link));
+  if (!UUID.test(issueId) || !UUID.test(companyId)) return null;
+  const target = await fs.realpath(link).catch(() => null);
+  if (!target || path.basename(target) !== issueId || path.basename(path.dirname(target)) !== companyId) return null;
+  const stat = await fs.lstat(target).catch(() => null);
+  if (!stat?.isDirectory() || stat.isSymbolicLink()) return null;
+  const roots = await Promise.all(relocatedTaskDirectoryRoots().map(root => fs.realpath(root).catch(() => null)));
+  const inside = roots.some(root => {
+    if (!root) return false;
+    const relative = path.relative(root, target);
+    return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
+  });
+  return inside ? target : null;
+}
+
+/** Reclaim a relocated task directory and its link together, never one without the other:
+ * the target moves aside first, and is moved back if the link cannot be removed. */
+async function detachRelocatedTaskDirectory(link: string, physical: string, trash: string) {
+  await fs.rename(physical, trash);
+  try {
+    await fs.unlink(link);
+  } catch (error) {
+    await fs.rename(trash, physical);
+    throw error;
+  }
 }
 
 async function exists(target: string) {
@@ -257,11 +302,14 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         }
         const cwd = workspace.cwd!;
         let state = readTaskDirectoryRetention(workspace);
-        const present = await directoryState(cwd) === "present";
+        const initial = await directoryState(cwd);
+        const present = initial.state !== "missing";
+        // A relocated directory is measured, captured and removed at its real location.
+        const physical = initial.state === "missing" ? cwd : initial.physical;
         if (!state) {
           if (!present) throw new Error("missing_task_directory");
-          result.candidateBytes = await allocatedBytes(cwd, () => { options.signal?.throwIfAborted(); return true; });
-          const captured = await captureTaskDirectorySnapshot(cwd, { limits: options.restorePoint?.limits, signal: options.signal });
+          result.candidateBytes = await allocatedBytes(physical, () => { options.signal?.throwIfAborted(); return true; });
+          const captured = await captureTaskDirectorySnapshot(physical, { limits: options.restorePoint?.limits, signal: options.signal });
           result.candidate = true;
           if (options.dryRun) return { ...result, skipReason: restorePointBlocked };
           const generation = Number(workspace.metadata?.lifecycleGeneration ?? 0) + 1;
@@ -269,7 +317,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
           pending = stored.ledgerId;
           result.restorePoint = true;
           state = { schema: TASK_DIRECTORY_RETENTION_SCHEMA, generation, removed: false,
-            trash: shortSiblingName(cwd, ".expired-"), restorePoint: stored.ref };
+            trash: shortSiblingName(physical, ".expired-"), restorePoint: stored.ref };
           if (await exists(state.trash)) throw new Error("unknown_task_directory_trash");
           const metadata = { ...workspace.metadata, lifecycleGeneration: generation, [TASK_DIRECTORY_RETENTION_KEY]: state };
           const archive = closed ? { metadata, updatedAt: options.now } : { status: "archived", closedAt: options.now,
@@ -293,7 +341,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
           }
         } else {
           result.candidate = true;
-          if (present) result.candidateBytes = await allocatedBytes(cwd, () => { options.signal?.throwIfAborted(); return true; });
+          if (present) result.candidateBytes = await allocatedBytes(physical, () => { options.signal?.throwIfAborted(); return true; });
           if (options.dryRun) return result;
         }
         if (!workspace) throw new Error("workspace_changed");
@@ -301,13 +349,14 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         if (!await isGitWorkspaceExpirationEligible(tx, workspace, options.now, undefined, { closedSiblingsAllowed: true })) {
           throw new Error("live_or_unresolved_consumer");
         }
-        if (await directoryState(cwd) === "present") {
-          const current = await inspectTaskDirectory(cwd, { limits: options.restorePoint?.limits, signal: options.signal })
+        const current = await directoryState(cwd);
+        if (current.state !== "missing") {
+          const inspected = await inspectTaskDirectory(current.physical, { limits: options.restorePoint?.limits, signal: options.signal })
             .catch((error: unknown) => {
               if (error instanceof TaskDirectorySnapshotSkip) return null;
               throw error;
             });
-          if (!current || current.digest !== state.restorePoint.digest) {
+          if (!inspected || inspected.digest !== state.restorePoint.digest) {
             if (workspace.cleanupReason === TASK_DIRECTORY_RETENTION_REASON) {
               const metadata: Record<string, unknown> = { ...workspace.metadata, lifecycleGeneration: state.generation + 1 };
               delete metadata[TASK_DIRECTORY_RETENTION_KEY];
@@ -321,7 +370,11 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
             await abandonTaskDirectoryRestorePoint(db, workspace.id, state.restorePoint.objectKey);
             throw new Error("task_directory_changed");
           }
-          await fs.rename(cwd, state.trash);
+          if (current.state === "relocated") {
+            // A trash recorded before this generation's relocation would be in the old place.
+            if (path.dirname(state.trash) !== path.dirname(current.physical)) throw new Error("task_directory_changed");
+            await detachRelocatedTaskDirectory(cwd, current.physical, state.trash);
+          } else await fs.rename(cwd, state.trash);
         }
         if (await exists(state.trash)) {
           const bytes = await allocatedBytes(state.trash, () => { options.signal?.throwIfAborted(); return true; }).catch(() => result.candidateBytes);
@@ -380,14 +433,16 @@ export async function restoreIsolatedTaskDirectory(input: {
   if (!await isIsolatedTaskDirectoryWorkspace(input.workspace)) throw new TaskDirectoryRestoreFailure("task_directory_identity_changed");
   const cwd = input.workspace.cwd!;
   const parent = path.dirname(cwd);
+  await assertWorkspaceStorageAvailable(parent);
   await fs.mkdir(parent, { recursive: true, mode: 0o700 });
   if (await fs.realpath(parent) !== parent) throw new TaskDirectoryRestoreFailure("task_directory_identity_changed");
   const ref = validateTaskDirectoryRestorePointRef(state.restorePoint, input.workspace);
-  if (await directoryState(cwd) === "present") {
+  const existing = await directoryState(cwd);
+  if (existing.state !== "missing") {
     if (!state.removed) return { restored: false, expired: false };
-    if ((await fs.readdir(cwd)).length === 0) await fs.rmdir(cwd);
+    if (existing.state === "present" && (await fs.readdir(cwd)).length === 0) await fs.rmdir(cwd);
     else {
-      const current = await inspectTaskDirectory(cwd, { signal: input.signal }).catch(() => null);
+      const current = await inspectTaskDirectory(existing.physical, { signal: input.signal }).catch(() => null);
       if (current?.digest === ref.digest) return { restored: false, expired: false };
       throw new TaskDirectoryRestoreFailure("task_directory_diverged");
     }
@@ -490,10 +545,8 @@ type FolderSweepOptions = {
 const CONSUMER_SKIPS = new Set(["live_workspace", "retention_pending", "project_workspace", "live_runtime_service", "live_run",
   "unsettled_finalization", "live_lease", "recovery_action"]);
 
-async function inspectTaskDirectoryFolder(db: Db, companyId: string, name: string, options: FolderSweepOptions): Promise<TaskDirectoryFolderResult | null> {
+async function inspectTaskDirectoryFolder(db: Db, root: string, companyId: string, name: string, options: FolderSweepOptions): Promise<TaskDirectoryFolderResult | null> {
   const nowMs = options.now.getTime();
-  const root = await isolatedTaskDirectoriesRoot();
-  if (!root) return null;
   const companyDir = path.join(root, companyId);
   const folder = path.join(companyDir, name);
   const result: TaskDirectoryFolderResult = { companyId, issueId: name, outcome: "skipped", reason: null, candidateBytes: 0, reclaimedBytes: 0 };
@@ -507,6 +560,8 @@ async function inspectTaskDirectoryFolder(db: Db, companyId: string, name: strin
     if (!stat) return null;
     const relocated = stat.isSymbolicLink() && await isRelocatedTaskDirectory(folder);
     if (!relocated && (stat.isSymbolicLink() || !stat.isDirectory())) throw new Error("unsafe_task_directory");
+    // Only a provable relocation is reclaimed; any other link is reported and never followed.
+    const relocatedTarget = relocated ? await relocatedTaskDirectoryTarget(folder) : null;
     const rows = await folderRows(db, folder);
     if (rows.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) return null;
     if (rows.some(row => hasPendingTaskDirectoryRetention(row))) throw new Error("retention_pending");
@@ -535,35 +590,39 @@ async function inspectTaskDirectoryFolder(db: Db, companyId: string, name: strin
       retry(tree.closedAt!.getTime() + options.orphanGraceMs);
       throw new Error("grace_pending");
     }
-    if (relocated) throw new Error("relocated_task_directory");
-    const newest = await newestTaskDirectoryMtime(folder, options.signal);
+    if (relocated && !relocatedTarget) throw new Error("relocated_task_directory");
+    const physical = relocatedTarget ?? folder;
+    const newest = await newestTaskDirectoryMtime(physical, options.signal);
     if (newest + options.orphanGraceMs > nowMs) {
       retry(newest + options.orphanGraceMs);
       throw new Error("recently_modified");
     }
     await withIsolatedRepositorySourceLock(db, companyId, name, async () => {
-      if (await directoryState(folder) !== "present") throw new Error("task_directory_changed");
-      const current = await folderRows(db, folder);
-      if (current.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) throw new Error("live_workspace");
-      if (current.some(row => hasPendingTaskDirectoryRetention(row))) throw new Error("retention_pending");
+      const current = await directoryState(folder);
+      if (current.state === "missing" || current.physical !== physical) throw new Error("task_directory_changed");
+      const currentRows = await folderRows(db, folder);
+      if (currentRows.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) throw new Error("live_workspace");
+      if (currentRows.some(row => hasPendingTaskDirectoryRetention(row))) throw new Error("retention_pending");
       const [currentIssue] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.id, name)));
       if (Boolean(currentIssue) !== Boolean(issue) || (currentIssue && currentIssue.executionWorkspaceId !== issue!.executionWorkspaceId)) {
         throw new Error("task_directory_changed");
       }
-      const consumer = await orphanConsumer(db, companyId, name, folder);
+      const consumer = await orphanConsumer(db, companyId, name, folder)
+        ?? (relocatedTarget ? await orphanConsumer(db, companyId, name, relocatedTarget) : null);
       if (consumer) throw new Error(consumer);
       if (tree.exists) {
         const latest = await issueTreeState(db, companyId, name);
         if (latest.open || !latest.closedAt || latest.closedAt.getTime() + options.orphanGraceMs > nowMs) throw new Error("issue_open");
       }
-      result.candidateBytes = await allocatedBytes(folder, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+      result.candidateBytes = await allocatedBytes(physical, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
       if (options.dryRun) {
         result.outcome = "dry_run";
         return;
       }
-      const trash = shortSiblingName(folder, ".expired-");
-      await fs.rename(folder, trash);
+      const trash = shortSiblingName(physical, ".expired-");
+      if (relocatedTarget) await detachRelocatedTaskDirectory(folder, relocatedTarget, trash);
+      else await fs.rename(folder, trash);
       await removeTaskDirectoryTree(trash).catch(() => {
         result.walkRetryAt = nowMs + TASK_DIRECTORY_RETRY_MS;
         throw new Error("task_directory_trash_pending");
@@ -585,8 +644,10 @@ export async function inspectIsolatedTaskDirectoryFolders(db: Db, folders: Array
   for (const folder of folders) {
     options.signal?.throwIfAborted();
     if (!IDENTITY.test(folder.companyId) || !IDENTITY.test(folder.issueId)) continue;
-    const result = await inspectTaskDirectoryFolder(db, folder.companyId, folder.issueId, options);
-    if (result) results.push(result);
+    for (const root of await isolatedTaskDirectoriesRoots()) {
+      const result = await inspectTaskDirectoryFolder(db, root, folder.companyId, folder.issueId, options);
+      if (result) results.push(result);
+    }
   }
   return results;
 }
@@ -598,22 +659,35 @@ export async function sweepIsolatedTaskDirectories(db: Db, options: FolderSweepO
   const nowMs = options.now.getTime();
   let retryAt: number | null = null;
   const retry = (at: number) => { retryAt = retryAt === null ? at : Math.min(retryAt, at); };
-  const root = await isolatedTaskDirectoriesRoot();
-  if (!root) return { results, next: null, retryAt };
-  const rootStat = await fs.lstat(root).catch(() => null);
-  if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) return { results, next: null, retryAt };
+  // Walk every root as one ordered listing so the cursor stays a plain `<companyId>/<name>`.
+  const entries = new Map<string, Array<{ root: string; companyId: string; name: string }>>();
+  for (const root of await isolatedTaskDirectoriesRoots()) {
+    const rootStat = await fs.lstat(root).catch(() => null);
+    if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) continue;
+    for (const companyId of await listDirectory(root)) {
+      if (!IDENTITY.test(companyId)) continue;
+      for (const name of await listDirectory(path.join(root, companyId))) {
+        const key = `${companyId}/${name}`;
+        entries.set(key, [...entries.get(key) ?? [], { root, companyId, name }]);
+      }
+    }
+  }
   const [afterCompany, afterIssue] = options.after?.split("/") ?? [];
   let inspected = 0;
   let lastPosition: string | null = null;
-  for (const companyId of await listDirectory(root)) {
-    if (!IDENTITY.test(companyId)) continue;
-    const companyDir = path.join(root, companyId);
-    for (const name of await listDirectory(companyDir)) {
-      options.signal?.throwIfAborted();
-      if (afterCompany !== undefined && (companyId < afterCompany || (companyId === afterCompany && name <= afterIssue!))) continue;
-      if (inspected >= limit) return { results, next: lastPosition, retryAt };
-      inspected += 1;
-      lastPosition = `${companyId}/${name}`;
+  const ordered = [...entries.keys()].sort((a, b) => {
+    const [ac, an] = a.split("/"), [bc, bn] = b.split("/");
+    return ac! < bc! ? -1 : ac! > bc! ? 1 : an! < bn! ? -1 : an! > bn! ? 1 : 0;
+  });
+  for (const key of ordered) {
+    const [companyId, name] = key.split("/") as [string, string];
+    options.signal?.throwIfAborted();
+    if (afterCompany !== undefined && (companyId < afterCompany || (companyId === afterCompany && name <= afterIssue!))) continue;
+    if (inspected >= limit) return { results, next: lastPosition, retryAt };
+    inspected += 1;
+    lastPosition = key;
+    for (const entry of entries.get(key)!) {
+      const companyDir = path.join(entry.root, companyId);
       if (TRASH.test(name)) {
         const folder = path.join(companyDir, name);
         const stat = await fs.lstat(folder).catch(() => null);
@@ -623,7 +697,7 @@ export async function sweepIsolatedTaskDirectories(db: Db, options: FolderSweepO
         await removeTaskDirectoryTree(folder).catch(() => retry(nowMs + TASK_DIRECTORY_RETRY_MS));
         continue;
       }
-      const result = await inspectTaskDirectoryFolder(db, companyId, name, options);
+      const result = await inspectTaskDirectoryFolder(db, entry.root, companyId, name, options);
       if (result) results.push(result);
     }
   }
@@ -654,8 +728,9 @@ export async function taskDirectoryFoldersForHints(db: Db, hints: { workspaceIds
   }
   const present: Array<{ companyId: string; issueId: string }> = [];
   for (const folder of folders.values()) {
-    const target = await canonicalTaskDirectory(folder.companyId, folder.issueId);
-    if (target && await exists(target)) present.push(folder);
+    for (const target of await taskDirectoryCandidates(folder.companyId, folder.issueId)) {
+      if (await exists(target)) { present.push(folder); break; }
+    }
   }
   return present;
 }

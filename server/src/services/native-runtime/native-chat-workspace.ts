@@ -3,6 +3,7 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { chatConversations, issues, executionWorkspaces, projectWorkspaces, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
+import { assertWorkspaceStorageAvailable, resolvePaperclipWorkspaceStorageRoot } from "../../workspace-storage.js";
 
 export type NativeChatWorkspaceScope = {
   companyId: string;
@@ -10,6 +11,8 @@ export type NativeChatWorkspaceScope = {
   issueId: string;
   projectId: string | null;
   instanceRoot: string;
+  /** Holds new task roots; defaults to instanceRoot. Legacy chat-workspaces stay under instanceRoot. */
+  storageRoot?: string;
   taskRoot: string;
   freshAttemptId?: string;
 };
@@ -79,6 +82,8 @@ export async function findNativeChatWorkspaceScope(
   const instanceRoot = await realpath(
     input.instanceRoot ?? resolvePaperclipInstanceRoot(),
   );
+  const configuredStorage = input.instanceRoot ? instanceRoot : resolvePaperclipWorkspaceStorageRoot();
+  const storageRoot = await realpath(configuredStorage).catch(() => path.resolve(configuredStorage));
   const projectId = issue.boundWorkspaceId ? issue.boundProjectId : issue.selection?.selection.kind === "task_directory"
     ? null : issue.configuredProjectId ?? (issue.hasConfiguredDefault ? issue.projectId : null);
   return {
@@ -88,13 +93,14 @@ export async function findNativeChatWorkspaceScope(
     projectId,
     ...(input.freshAttemptId ? { freshAttemptId: input.freshAttemptId } : {}),
     instanceRoot,
+    storageRoot,
     // This must be a sibling of agent homes, not a child readable by an old
     // provider thread whose immutable permission root is the entire agent home.
     taskRoot: input.freshAttemptId
-      ? path.join(instanceRoot, "isolated-workspace-attempts", segment(input.companyId), segment(issue.id),
+      ? path.join(storageRoot, "isolated-workspace-attempts", segment(input.companyId), segment(issue.id),
         segment(input.freshAttemptId), ...(projectId ? ["workspace"] : []))
       : issue.boundSourceIssueId === issue.id && issue.boundCwd
-      ? issue.boundCwd : input.admittedCwd ?? path.join(instanceRoot, "isolated-workspaces", segment(input.companyId), segment(issue.id)),
+      ? issue.boundCwd : input.admittedCwd ?? path.join(storageRoot, "isolated-workspaces", segment(input.companyId), segment(issue.id)),
   };
 }
 
@@ -109,8 +115,17 @@ export type NativeChatProjectWorkspace = {
   providerRef: string | null;
 };
 
+/** The root a task root sits under: the storage root, else the instance root (legacy rows). */
+function nativeChatTaskBase(scope: NativeChatWorkspaceScope): string {
+  for (const base of [scope.storageRoot ?? scope.instanceRoot, scope.instanceRoot]) {
+    const first = path.relative(base, scope.taskRoot).split(path.sep)[0];
+    if (first === "isolated-workspaces" || first === "isolated-workspace-attempts") return base;
+  }
+  return scope.instanceRoot;
+}
+
 function isNativeChatTaskRoot(scope: NativeChatWorkspaceScope): boolean {
-  const relative = path.relative(scope.instanceRoot, scope.taskRoot);
+  const relative = path.relative(nativeChatTaskBase(scope), scope.taskRoot);
   const allowedTask = path.join("isolated-workspaces", segment(scope.companyId), segment(scope.issueId));
   const legacyParts = relative.split(path.sep);
   const attempt = relative.split(path.sep);
@@ -158,9 +173,11 @@ export async function materializeNativeChatTaskRoot(
 ): Promise<string> {
   if (scope.projectId)
     throw new Error("native_chat_workspace_project_requires_isolation");
-  let cursor = scope.instanceRoot;
-  const relative = path.relative(scope.instanceRoot, scope.taskRoot);
+  const base = nativeChatTaskBase(scope);
+  let cursor = base;
+  const relative = path.relative(base, scope.taskRoot);
   if (!isNativeChatTaskRoot(scope)) throw new Error("native_chat_workspace_path_not_isolated");
+  await assertWorkspaceStorageAvailable(scope.taskRoot);
   for (const part of relative.split(path.sep)) {
     cursor = path.join(cursor, part);
     await mkdir(cursor, { mode: 0o700 }).catch(
