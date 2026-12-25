@@ -324,8 +324,12 @@ async function sendRequest(input: {
     // that dribbles bytes could reset forever, so hold a hard timer instead.
     const headersTimer = setTimeout(() => {
       // Destroying the request tears the socket down too, so a silent peer costs
-      // neither a pending handler nor a leaked descriptor.
-      req.destroy(markRemoteConnectionFailure(error("Remote MCP endpoint did not respond in time", "remote_http_response_timeout"), "connection_timeout"));
+      // neither a pending handler nor a leaked descriptor. Reject first: once
+      // header bytes have arrived, Node 24.24+ reports the destroy as a generic
+      // "socket hang up" (ECONNRESET) instead of the error passed to it.
+      const timeout = markRemoteConnectionFailure(error("Remote MCP endpoint did not respond in time", "remote_http_response_timeout"), "connection_timeout");
+      reject(timeout);
+      req.destroy(timeout);
     }, responseTimeoutMs);
     headersTimer.unref?.();
     req.on("response", () => clearTimeout(headersTimer));
