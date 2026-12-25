@@ -24,6 +24,20 @@ describe("Claude model defaults", () => {
     expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
+  it.each([
+    ["claude-fable-5-2", "2.1.321"],
+    ["global.anthropic.claude-fable-5-2", "2.1.321"],
+    ["claude-opus-5-6", "2.1.354"],
+    ["global.anthropic.claude-opus-5-6", "2.1.354"],
+    ["claude-sonnet-5-6", "2.1.354"],
+    ["global.anthropic.claude-sonnet-5-6", "2.1.354"],
+    ["claude-haiku-5-5", "2.1.293"],
+    ["us.anthropic.claude-haiku-5-5", "2.1.293"],
+  ])("requires its CLI floor and offers all efforts for %s", (model, floor) => {
+    expect(minimumClaudeCliVersionForModel(model)).toBe(floor);
+    expect(claudeLocalReasoningEffortsForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
   it("keeps model-specific Claude reasoning limits", () => {
     expect(claudeLocalReasoningEffortsForModel("claude-fable-5-1")).toContain("xhigh");
     expect(claudeLocalReasoningEffortsForModel("claude-sonnet-5")).toContain("max");

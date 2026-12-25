@@ -12,6 +12,16 @@ describe("complete Anthropic receipt pricing", () => {
     expect(priced.pricingProvenance).toMatchObject({ version: "anthropic-standard-2026-10-12", inputCentsPerMillion: "400", cachedInputCentsPerMillion: "20", cacheWriteCentsPerMillion: "800", outputCentsPerMillion: "2000" });
     expect(priced.costStatus).toBe("estimated");
   });
+  it("prices Opus 5.6 with its own rate card", () => {
+    const priced = priceAnthropicReceipt({ ...receipt, model: "claude-opus-5-6" });
+    expect(priced.costUsdExact).toBe("0.270291600");
+    expect(priced.pricingProvenance).toMatchObject({ version: "anthropic-standard-2026-12-25", outputCentsPerMillion: "2000" });
+  });
+  it("prices a dated snapshot id with its model's rate card", () => {
+    const priced = priceAnthropicReceipt({ ...receipt, model: "claude-haiku-4-5-20251001" });
+    expect(priced.costUsdExact).toBe("0.077983800");
+    expect(priced.pricingProvenance).toMatchObject({ inputCentsPerMillion: "100", outputCentsPerMillion: "500" });
+  });
   it("prices complete counters conservatively and labels their provenance as an estimate", () => {
     const priced = priceAnthropicReceipt(receipt);
     expect(priced.costUsdExact).toBe("0.155967600");
