@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 
@@ -274,6 +274,9 @@ function buildContext(root: string, overrides: Partial<AdapterExecutionContext> 
 
 describe("claude_local ACP lane", () => {
   it("uses the same default model in ACP startup and session identity", async () => {
+    // The executor inherits process.env; a host ANTHROPIC_MODEL (set inside Paperclip agent runs) would mask the default.
+    vi.stubEnv("ANTHROPIC_MODEL", "");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const root = await makeTempRoot("paperclip-claude-acp-default-");
     const meta: AdapterInvocationMeta[] = [];
     const execute = createClaudeAcpExecutor({
@@ -283,7 +286,7 @@ describe("claude_local ACP lane", () => {
       onMeta: async (payload) => { meta.push(payload); },
     }));
     expect(result.exitCode).toBe(0);
-    expect(meta[0]?.env?.ANTHROPIC_MODEL).toBe("claude-opus-5-5");
+    expect(meta[0]?.env?.ANTHROPIC_MODEL).toBe("claude-opus-5-6");
   });
 
   it("keeps ACP model precedence consistent with CLI and provider overrides", () => {
