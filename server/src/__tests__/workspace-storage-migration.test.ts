@@ -185,4 +185,32 @@ describeEmbeddedPostgres("workspace storage migration", () => {
     expect(await exists(path.join(storageRoot, "isolated-workspaces", companyId, issueId))).toBe(false);
     expect((await row()).cwd).toBe(taskDir(issueId));
   });
+
+  it("moves a relocated workspace whose worktree metadata names it through its old link", async () => {
+    // Created at the legacy path, then moved to cold storage by hand with a link left behind:
+    // the worktree's .git and the repository's worktrees/*/gitdir still spell the legacy path.
+    const issueId = randomUUID();
+    const legacy = taskDir(issueId);
+    await fs.mkdir(legacy, { recursive: true });
+    execFileSync("git", ["clone", "-q", repo, path.join(legacy, "printpop")]);
+    git(path.join(legacy, "printpop"), "worktree", "add", "-q", path.join(legacy, "rel"), "-b", "rel");
+    const target = path.join(cold, companyId, issueId);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.rename(legacy, target);
+    await fs.symlink(target, legacy);
+
+    const plan = await planWorkspaceStorageMigration(env());
+    const item = plan.items.find(candidate => candidate.source === legacy)!;
+    const files = item.files.map(file => file.file);
+    expect(new Set(files).size).toBe(files.length);
+    expect(files).toContain(path.join(target, "printpop", ".git", "worktrees", "rel", "gitdir"));
+
+    const entries = await applyWorkspaceStorageMigration(db, plan, { journal: async () => undefined });
+    expect(entries.map(entry => [entry.source, entry.status, entry.error ?? null])).toContainEqual([legacy, "done", null]);
+    const moved = path.join(storageRoot, "isolated-workspaces", companyId, issueId);
+    expect(await exists(legacy)).toBe(false);
+    expect(await exists(target)).toBe(false);
+    expect(git(path.join(moved, "rel"), "rev-parse", "--abbrev-ref", "HEAD")).toBe("rel");
+    expect(git(path.join(moved, "printpop"), "worktree", "list")).toContain(path.join(moved, "rel"));
+  });
 });
