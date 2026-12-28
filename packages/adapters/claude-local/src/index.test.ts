@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL, resolveClaudeModel } from "./index.js";
+import { PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
+import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL, models, resolveClaudeModel } from "./index.js";
 import { minimumClaudeCliVersionForModel } from "./server/cli-capabilities.js";
 
 describe("Claude model defaults", () => {
@@ -47,9 +48,22 @@ describe("Claude model defaults", () => {
     expect(claudeLocalReasoningEffortsForModel("custom-model")).toEqual(["low", "medium", "high"]);
   });
 
-  it.each([undefined, null, "", "  "])("uses Opus 5.5 for an unset model (%j)", (model) => {
-    expect(DEFAULT_CLAUDE_LOCAL_MODEL).toBe("claude-opus-5-5");
-    expect(resolveClaudeModel(model)).toBe("claude-opus-5-5");
+  it.each([undefined, null, "", "  "])("uses the newest Opus for an unset model (%j)", (model) => {
+    expect(DEFAULT_CLAUDE_LOCAL_MODEL).toBe("claude-opus-5-6");
+    expect(resolveClaudeModel(model)).toBe("claude-opus-5-6");
+  });
+
+  it("derives the default from the first Opus in the catalog", () => {
+    expect(DEFAULT_CLAUDE_LOCAL_MODEL).toBe(models.find((model) => model.id.startsWith("claude-opus-"))?.id);
+  });
+
+  it("keeps the paperclip_runner Claude default in step with claude_local", () => {
+    // adapter-utils cannot import this package, so its copy is guarded here.
+    expect(PAPERCLIP_RUNNER_DEFAULT_MODELS.acpx).toBe(DEFAULT_CLAUDE_LOCAL_MODEL);
+  });
+
+  it("has a CLI floor for the default model", () => {
+    expect(minimumClaudeCliVersionForModel(DEFAULT_CLAUDE_LOCAL_MODEL)).toBeTruthy();
   });
 
   it("keeps explicit model IDs ahead of environment overrides", () => {

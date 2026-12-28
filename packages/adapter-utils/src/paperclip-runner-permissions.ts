@@ -12,7 +12,9 @@ export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS = 300_000;
 export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS = 86_400_000;
 export const PAPERCLIP_RUNNER_DEFAULT_MODELS = {
   codex: "gpt-6.1-sol",
-  acpx: "claude-opus-5-5",
+  // Must equal DEFAULT_CLAUDE_LOCAL_MODEL (newest Opus in the claude_local catalog); a
+  // claude-local test fails when they drift. adapter-utils cannot import claude-local.
+  acpx: "claude-opus-5-6",
   opencode: "openrouter/deepseek/deepseek-v4-flash-0731",
 } as const;
 

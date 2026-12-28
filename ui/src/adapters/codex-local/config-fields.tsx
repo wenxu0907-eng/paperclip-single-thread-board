@@ -7,6 +7,7 @@ import { configFieldsForSection } from "../config-sections";
 import type { AdapterConfigFieldsProps } from "../types";
 import type { CreateConfigValues } from "@paperclipai/adapter-utils";
 import { buildCodexLocalConfig } from "@paperclipai/adapter-codex-local/ui";
+import { DEFAULT_CLAUDE_LOCAL_MODEL } from "@paperclipai/adapter-claude-local";
 import {
   Field,
   ToggleField,
@@ -40,7 +41,7 @@ const inputClass =
 const instructionsFileHint =
   "Absolute path to a markdown file (e.g. AGENTS.md) that defines this agent's behavior. Injected into the system prompt at runtime. Note: Codex may still auto-apply repo-scoped AGENTS.md files from the workspace.";
 const defaultOpenCodeRunnerModel = "openrouter/deepseek/deepseek-v4-flash-0731";
-const defaultAcpxClaudeModel = "claude-opus-5-5";
+const defaultAcpxClaudeModel = DEFAULT_CLAUDE_LOCAL_MODEL;
 const defaultClaudeManagedModel = "claude-sonnet-5";
 const defaultAwsAgentCoreModel = "global.anthropic.claude-sonnet-4-6";
 const runnerHarnessOptions = [

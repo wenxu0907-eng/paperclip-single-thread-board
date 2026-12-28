@@ -23,6 +23,11 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
 });
 
 import { execute } from "./execute.js";
+import { DEFAULT_CLAUDE_LOCAL_MODEL } from "../index.js";
+import { minimumClaudeCliVersionForModel } from "./cli-capabilities.js";
+
+// Report a CLI new enough for whatever the default model is, so default bumps do not break this.
+const fixtureCliVersion = minimumClaudeCliVersionForModel(DEFAULT_CLAUDE_LOCAL_MODEL) ?? "2.1.284";
 
 // Tool output the agent itself printed. It carries the literal phrase the
 // model-not-found detector scans for, but the provider never returned it.
@@ -56,7 +61,7 @@ function buildProcResult(resultEvent: Record<string, unknown>, extraStdout = "")
 function mockExecutionResult(result: ReturnType<typeof buildProcResult>) {
   runAdapterExecutionTargetProcess.mockImplementation(async (_runId: string, _target: unknown, _command: string, args: string[]) =>
     args.includes("--version")
-      ? { ...result, exitCode: 0, stdout: "2.1.284 (Claude Code)" }
+      ? { ...result, exitCode: 0, stdout: `${fixtureCliVersion} (Claude Code)` }
       : result,
   );
 }
